@@ -1,0 +1,10 @@
+{% extends "base.html" %}{% block content %}
+<h1>Dashboard</h1>
+<p class="lead">Bedienung des Automaten erfolgt über das Nextion-Display. Diese Weboberfläche dient zur Administration und Diagnose.</p>
+<div class="stats">
+  <div class="card"><span>Fächer gesamt</span><b>{{ lockers|length }}</b></div>
+  <div class="card green"><span>Verfügbar</span><b>{{ available }}</b></div>
+  <div class="card orange"><span>Verkauft/gesperrt</span><b>{{ locked }}</b></div>
+  <div class="card"><span>Ungenutzt</span><b>{{ unused }}</b></div>
+</div>
+{% endblock %}

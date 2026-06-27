@@ -1,0 +1,28 @@
+<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WeinXpress Raspberry V1.1.4</title><link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}"></head>
+<body><div class="shell"><aside><div class="logo">Wein<span>Xpress</span></div><div class="sub">Raspberry V1.1.4</div>
+<nav>
+  {% if current_user %}
+  <a href="/">Dashboard</a>
+  <a href="/sale">Testverkauf</a>
+  <a href="/lockers">Fächer</a>
+  <a href="/sales">Verkäufe</a>
+  {% if is_admin %}
+  <div class="dropdown">
+    <button class="dropbtn" type="button">Einstellungen ▾</button>
+    <div class="dropdown-content">
+      <a href="/settings">Übersicht</a>
+      <a href="/modules">Modulverwaltung</a>
+      <a href="/users">Benutzer</a>
+      <a href="/notifications">Benachrichtigungen</a>
+    </div>
+  </div>
+  {% endif %}
+  <div class="userbox">
+    <strong>{{ current_user.username }}</strong>
+    <small>{{ "Administrator" if current_user.role == "admin" else "Benutzer" }}</small>
+    <a href="/logout">Abmelden</a>
+  </div>
+  {% endif %}
+</nav></aside>
+<main>{% with messages=get_flashed_messages(with_categories=true) %}{% for cat,msg in messages %}<div class="msg {{cat}}">{{msg}}</div>{% endfor %}{% endwith %}{% block content %}{% endblock %}</main></div></body></html>

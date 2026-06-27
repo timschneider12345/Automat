@@ -1,0 +1,7 @@
+{% extends "base.html" %}{% block content %}
+<h1>Fach {{locker.locker_number}} bearbeiten</h1><div class="card"><form method="post" class="form">
+<label class="check"><input type="checkbox" name="enabled" {% if locker.enabled %}checked{% endif %}> Fach aktiv</label>
+<label>Produkt<input name="product_name" value="{{locker.product_name or ''}}"></label><label>Preis €<input name="price_eur" value="{{'%.2f'|format(locker.price_cents/100)}}"></label>
+<label>Status<select name="status">{% for s in ['UNUSED','EMPTY','AVAILABLE','SOLD_LOCKED','DISABLED'] %}<option value="{{s}}" {% if locker.status==s %}selected{% endif %}>{{s}}</option>{% endfor %}</select></label>
+<label class="check"><input type="checkbox" name="requires_age_check" {% if locker.requires_age_check %}checked{% endif %}> Altersprüfung erforderlich</label><button>Speichern</button></form></div>
+{% endblock %}
