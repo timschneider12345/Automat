@@ -8,11 +8,15 @@ RELAY_GPIO_MAP = {
     2: 27,
 }
 
+# Relais-Impulsdauer
 RELAY_PULSE_SECONDS = 10
 
-# Viele Relaiskarten sind "active LOW".
-# Wenn deine Relaiskarte bei HIGH schaltet, setze RELAY_ACTIVE_LOW = False
-RELAY_ACTIVE_LOW = False
+# WICHTIG:
+# Dein Relais schaltet erst nach 10 Sekunden, wenn diese Einstellung falsch ist.
+# Viele 5V-Relaiskarten arbeiten active-low:
+#   GPIO LOW  = Relais EIN
+#   GPIO HIGH = Relais AUS
+RELAY_ACTIVE_LOW = True
 
 # Nextion Display seriell
 NEXTION_ENABLED = True
