@@ -10,12 +10,27 @@ except Exception:
 
 from config import RELAY_GPIO_MAP, RELAY_PULSE_SECONDS, RELAY_ACTIVE_LOW
 
-
 _initialized = False
+
+
+def _states():
+    """
+    RELAY_ACTIVE_LOW = True:
+        Relais EIN  = GPIO LOW
+        Relais AUS  = GPIO HIGH
+
+    RELAY_ACTIVE_LOW = False:
+        Relais EIN  = GPIO HIGH
+        Relais AUS  = GPIO LOW
+    """
+    if RELAY_ACTIVE_LOW:
+        return GPIO.LOW, GPIO.HIGH
+    return GPIO.HIGH, GPIO.LOW
 
 
 def setup_gpio():
     global _initialized
+
     if _initialized:
         return
 
@@ -24,13 +39,15 @@ def setup_gpio():
         _initialized = True
         return
 
+    GPIO.setwarnings(False)
     GPIO.setmode(GPIO.BCM)
 
-    off_state = GPIO.HIGH if RELAY_ACTIVE_LOW else GPIO.LOW
+    on_state, off_state = _states()
 
     for pin in RELAY_GPIO_MAP.values():
         GPIO.setup(pin, GPIO.OUT)
         GPIO.output(pin, off_state)
+        print(f"[GPIO] GPIO {pin} vorbereitet: AUS")
 
     _initialized = True
     print("[GPIO] Initialisiert")
@@ -39,16 +56,20 @@ def setup_gpio():
 def _pulse(pin: int):
     setup_gpio()
 
-    on_state = GPIO.LOW if RELAY_ACTIVE_LOW else GPIO.HIGH
-    off_state = GPIO.HIGH if RELAY_ACTIVE_LOW else GPIO.LOW
-
     if not GPIO_AVAILABLE:
-        print(f"[GPIO MOCK] Relais GPIO {pin} für {RELAY_PULSE_SECONDS}s geschaltet")
+        print(f"[GPIO MOCK] GPIO {pin}: EIN für {RELAY_PULSE_SECONDS}s")
         time.sleep(RELAY_PULSE_SECONDS)
+        print(f"[GPIO MOCK] GPIO {pin}: AUS")
         return
 
+    on_state, off_state = _states()
+
+    print(f"[GPIO] GPIO {pin}: RELAIS EIN")
     GPIO.output(pin, on_state)
+
     time.sleep(RELAY_PULSE_SECONDS)
+
+    print(f"[GPIO] GPIO {pin}: RELAIS AUS")
     GPIO.output(pin, off_state)
 
 
@@ -65,4 +86,10 @@ def open_locker(locker_number: int):
 
 def cleanup_gpio():
     if GPIO_AVAILABLE:
+        on_state, off_state = _states()
+        for pin in RELAY_GPIO_MAP.values():
+            try:
+                GPIO.output(pin, off_state)
+            except Exception:
+                pass
         GPIO.cleanup()
