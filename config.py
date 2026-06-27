@@ -9,7 +9,7 @@ RELAY_GPIO_MAP = {
 }
 
 # Relais-Impulsdauer
-RELAY_PULSE_SECONDS = 10
+RELAY_PULSE_SECONDS = 5
 
 # WICHTIG:
 # Dein Relais schaltet erst nach 10 Sekunden, wenn diese Einstellung falsch ist.
