@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse, json, os, secrets, signal, sqlite3, threading, time
 import accounts
+import advertising
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -123,8 +124,23 @@ class Handler(BaseHTTPRequestHandler):
         for k,v in (headers or {}).items(): self.send_header(k,v)
         self.end_headers(); self.wfile.write(b)
     def local(self): return self.client_address[0] in ('127.0.0.1','::1')
+    def do_HEAD(self):
+        if self.path.split('?')[0]=='/advertising/video' and self.ad_access():
+            advertising.serve(self)
+        else:
+            self.send_response(404); self.send_header('Content-Length','0'); self.end_headers()
+    def ad_access(self):
+        if self.local(): return True
+        with LOCK,db() as c:
+            user=accounts.current(c,self.headers)
+            return bool(user and user['role']=='admin')
     def do_GET(self):
         p=self.path.split('?')[0]
+        if p in ('/advertising/video','/api/advertising/status'):
+            if not self.ad_access(): self.respond(403,{'error':'Keine Berechtigung'}); return
+            if p=='/advertising/video': advertising.serve(self); return
+            with LOCK: self.respond(200,dict(advertising.status(),busy=bool(jobs)))
+            return
         if p in ('/','/admin','/api/state'):
             with LOCK,db() as c: user=accounts.current(c,self.headers)
             if not user:
@@ -146,7 +162,7 @@ class Handler(BaseHTTPRequestHandler):
                 user=accounts.current(c,self.headers)
                 if not user: self.respond(401,{'error':'Anmeldung erforderlich'}); return
                 admin=user['role']=='admin'
-                self.respond(200,dict(user=user,users=accounts.list_users(c) if admin else [],slots=rows,products=[dict(r) for r in c.execute('SELECT * FROM products ORDER BY name')],settings=settings(c) if admin else {},sales=[dict(r) for r in c.execute('SELECT * FROM sales ORDER BY rowid DESC LIMIT 200')] if admin else [],events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')] if admin else [],mode=MODE,error=hardware_error,busy=bool(jobs))); return
+                self.respond(200,dict(advertising=advertising.status() if admin else {},user=user,users=accounts.list_users(c) if admin else [],slots=rows,products=[dict(r) for r in c.execute('SELECT * FROM products ORDER BY name')],settings=settings(c) if admin else {},sales=[dict(r) for r in c.execute('SELECT * FROM sales ORDER BY rowid DESC LIMIT 200')] if admin else [],events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')] if admin else [],mode=MODE,error=hardware_error,busy=bool(jobs))); return
         self.respond(404,{'error':'Nicht gefunden'})
     def do_POST(self):
         p=self.path
@@ -155,7 +171,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get('Content-Type','').split(';')[0]!='application/json' or self.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none') or (self.headers.get('Origin') and self.headers['Origin']!='http://'+self.headers.get('Host','')): self.respond(403,{'error':'Anfrage abgelehnt'}); return
         try:
             n=int(self.headers.get('Content-Length','0'))
-            if not 0<n<=32768: raise Problem('Ungültige Anfrage')
+            limit=200000 if p=='/api/advertising/chunk' else 32768
+            if not 0<n<=limit: raise Problem('Ungültige Anfrage')
             d=json.loads(self.rfile.read(n)); now=time.monotonic()
             with LOCK,db() as c:
                 if p=='/api/login':
@@ -169,6 +186,16 @@ class Handler(BaseHTTPRequestHandler):
                         self.respond(200,{'ok':True},headers={'Set-Cookie':f'{accounts.COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'}); return
                     if user['role']!='admin' and p not in ('/api/edit','/api/product','/api/refill','/api/open','/api/password'):
                         self.respond(403,{'error':'Keine Berechtigung'}); return
+                    if p.startswith('/api/advertising/'):
+                        action=p.rsplit('/',1)[-1]; owner=accounts.cookie_token(self.headers)
+                        if action=='begin': result=advertising.begin(d,owner)
+                        elif action=='chunk': result=advertising.chunk(d,owner)
+                        elif action=='finish': result=advertising.finish(d,owner); log(c,0,'Werbevideo hochgeladen: '+user['name'])
+                        elif action=='abort': result=advertising.abort(d,owner)
+                        elif action=='enable': result=advertising.enable(d); log(c,0,'Werbung '+('aktiviert' if d['enabled'] else 'deaktiviert'))
+                        elif action=='remove': result=advertising.remove(); log(c,0,'Werbevideo gelöscht: '+user['name'])
+                        else: self.respond(404,{'error':'Nicht gefunden'}); return
+                        c.commit(); self.respond(200,result); return
                     if p=='/api/password':
                         accounts.change_password(c,user['name'],d); log(c,0,'Passwort geändert: '+user['name']); c.commit(); accounts.logout(self.headers)
                         self.respond(200,{'ok':True},headers={'Set-Cookie':f'{accounts.COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'}); return
