@@ -24,7 +24,7 @@ def init():
         if not c.execute('SELECT 1 FROM slots LIMIT 1').fetchone():
             c.executemany('INSERT INTO products VALUES(?,?,?,?,?)',[(1,'Riesling trocken','Weißwein',790,16),(2,'Grauburgunder','Weißwein',890,16),(3,'Spätburgunder','Rotwein',990,16)])
             c.executemany('INSERT INTO slots VALUES(?,?,?,?,?,?,?)',[(i,(i-1)%3+1,int(i!=2),None,PINS[i-1],int(i<=2),SENSORS[i-1]) for i in range(1,13)])
-        for k,v in {'monitor':False,'active_low':True,'closed_low':True,'pulse':10}.items(): c.execute('INSERT OR IGNORE INTO settings VALUES(?,?)',(k,json.dumps(v)))
+        for k,v in {'monitor':False,'active_low':True,'closed_low':True,'pulse':10,'age_enabled':False}.items(): c.execute('INSERT OR IGNORE INTO settings VALUES(?,?)',(k,json.dumps(v)))
         c.execute("UPDATE sales SET status='Unterbrochen – Bestand prüfen' WHERE status IN ('Entriegelung läuft','Vorbereitung')")
 def settings(c): return {r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings')}
 def slots(c): return [dict(r) for r in c.execute('SELECT s.*,p.name,p.category,p.age,p.cents AS product_cents,COALESCE(s.price,p.cents) AS cents FROM slots s LEFT JOIN products p ON s.product=p.id ORDER BY s.id')]
@@ -110,13 +110,29 @@ def integer(v,lo,hi):
 def boolean(v):
     if type(v)!=bool: raise Problem('Ungültiger Schalterwert')
     return v
+def age_enabled(c):
+    return settings(c).get('age_enabled',False) is True
+
+def check_age(c,slot):
+    # No verifier integrated yet. Never treat a button or a test payment as age proof.
+    if age_enabled(c) and slot.get('age') != 0:
+        raise Problem('Altersprüfung noch nicht verfügbar – bitte anderes Fach wählen')
+
 def product_save(c,d):
-    name=str(d['name']).strip(); category=str(d['category']).strip(); cents=integer(d['cents'],1,100000); age=integer(d['age'],0,18)
-    if not name or len(name)>100 or len(category)>60 or age not in (0,16,18): raise Problem('Ungültiges Produkt')
-    if d.get('id') is None: return c.execute('INSERT INTO products(name,category,cents,age) VALUES(?,?,?,?)',(name,category,cents,age)).lastrowid
-    i=integer(d['id'],1,2**31-1)
-    if not c.execute('UPDATE products SET name=?,category=?,cents=?,age=? WHERE id=?',(name,category,cents,age,i)).rowcount: raise Problem('Produkt nicht gefunden')
+    name=str(d['name']).strip(); category=str(d['category']).strip(); cents=integer(d['cents'],1,100000)
+    if not name or len(name)>100 or len(category)>60: raise Problem('Ungültiges Produkt')
+    i=None if d.get('id') is None else integer(d['id'],1,2**31-1)
+    old=c.execute('SELECT age FROM products WHERE id=?',(i,)).fetchone() if i is not None else None
+    if i is not None and old is None: raise Problem('Produkt nicht gefunden')
+    if age_enabled(c) and 'age' in d:
+        age=integer(d['age'],0,18)
+        if age not in (0,16,18): raise Problem('Ungültiges Mindestalter')
+    else:
+        age=old['age'] if old is not None else 18
+    if i is None: return c.execute('INSERT INTO products(name,category,cents,age) VALUES(?,?,?,?)',(name,category,cents,age)).lastrowid
+    c.execute('UPDATE products SET name=?,category=?,cents=?,age=? WHERE id=?',(name,category,cents,age,i))
     return i
+
 class Handler(BaseHTTPRequestHandler):
     def respond(self,status,data,ctype='application/json; charset=utf-8',headers=None):
         b=data if isinstance(data,bytes) else json.dumps(data,ensure_ascii=False).encode()
@@ -162,7 +178,11 @@ class Handler(BaseHTTPRequestHandler):
                 user=accounts.current(c,self.headers)
                 if not user: self.respond(401,{'error':'Anmeldung erforderlich'}); return
                 admin=user['role']=='admin'
-                self.respond(200,dict(advertising=advertising.status() if admin else {},user=user,users=accounts.list_users(c) if admin else [],slots=rows,products=[dict(r) for r in c.execute('SELECT * FROM products ORDER BY name')],settings=settings(c) if admin else {},sales=[dict(r) for r in c.execute('SELECT * FROM sales ORDER BY rowid DESC LIMIT 200')] if admin else [],events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')] if admin else [],mode=MODE,error=hardware_error,busy=bool(jobs))); return
+                age_on=age_enabled(c)
+                products=[dict(r) for r in c.execute('SELECT * FROM products ORDER BY name')]
+                if not age_on:
+                    for item in rows+products: item.pop('age',None)
+                self.respond(200,dict(age_enabled=age_on,advertising=advertising.status() if admin else {},user=user,users=accounts.list_users(c) if admin else [],slots=rows,products=products,settings=settings(c) if admin else {},sales=[dict(r) for r in c.execute('SELECT * FROM sales ORDER BY rowid DESC LIMIT 200')] if admin else [],events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')] if admin else [],mode=MODE,error=hardware_error,busy=bool(jobs))); return
         self.respond(404,{'error':'Nicht gefunden'})
     def do_POST(self):
         p=self.path
@@ -196,6 +216,12 @@ class Handler(BaseHTTPRequestHandler):
                         elif action=='remove': result=advertising.remove(); log(c,0,'Werbevideo gelöscht: '+user['name'])
                         else: self.respond(404,{'error':'Nicht gefunden'}); return
                         c.commit(); self.respond(200,result); return
+                    if p=='/api/age-settings':
+                        enabled=boolean(d['enabled'])
+                        if jobs: raise Problem('Zuerst laufende Entriegelung abwarten')
+                        c.execute('INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)',('age_enabled',json.dumps(enabled)))
+                        c.commit(); orders.clear()
+                        self.respond(200,{'ok':True}); return
                     if p=='/api/password':
                         accounts.change_password(c,user['name'],d); log(c,0,'Passwort geändert: '+user['name']); c.commit(); accounts.logout(self.headers)
                         self.respond(200,{'ok':True},headers={'Set-Cookie':f'{accounts.COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'}); return
@@ -214,7 +240,7 @@ class Handler(BaseHTTPRequestHandler):
                 if p=='/api/select':
                     i=integer(d['id'],1,12); s=rows[i]
                     if not s['full'] or s['product'] is None: self.respond(200,{'state':'empty'}); return
-                    ready(i); token=secrets.token_urlsafe(24); orders[token]=dict(id=i,cents=s['cents'],product=s['product'],expiry=now+120)
+                    check_age(c,s); ready(i); token=secrets.token_urlsafe(24); orders[token]=dict(id=i,cents=s['cents'],product=s['product'],expiry=now+120)
                     self.respond(200,dict(state='pay',token=token,id=i,cents=s['cents'])); return
                 if p=='/api/cancel': orders.pop(str(d['token']),None)
                 elif p=='/api/pay-test':
@@ -222,7 +248,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not o: raise Problem('Vorgang abgelaufen oder bereits verarbeitet')
                     i=o['id']; s=rows[i]
                     if not s['full'] or s['cents']!=o['cents'] or s['product']!=o['product']: raise Problem('Fach geändert – bitte neu wählen')
-                    ready(i)
+                    check_age(c,s); ready(i)
                     c.execute('INSERT INTO sales(token,slot,cents,name,status) VALUES(?,?,?,?,?)',(token,i,s['cents'],s['name'],'Vorbereitung')); c.commit()
                     try: start_open(c,i,token)
                     except Exception as e:
