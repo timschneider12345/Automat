@@ -61,3 +61,11 @@ V2.5.6
 - Dashboard: Tages- und Monatsgewinn (Rohertrag = Verkauf minus historischer Einkaufspreis), nur mit Statistik- und Kostenberechtigung. Fehlende Einkaufspreise ergeben keinen scheinbaren Nullgewinn. Test- und Echtverkäufe bleiben getrennt.
 - PDF-Abrechnung: Datum, Produktname, Verkaufspreis, chronologisch, je Verkauf eine Zeile, Gesamtumsatz und Anzahl. Nur abgeschlossene bzw. bestätigte bezahlte Verkäufe, Testberichte gekennzeichnet. Wiederholte Tabellenköpfe und Seitenzahlen. Manueller und automatischer PDF-Versand nutzt neues Layout.
 - CSV/Excel sowie Datenbankstruktur unverändert.
+
+
+V2.5.7
+- Einstellungen > E-Mail & Benachrichtigungen: E-Mail pro erfolgreichem Verkauf bzw. bestätigter Zahlung. Standardmäßig deaktiviert. Optional eigener Empfänger, ansonsten Standardempfänger. Testverkäufe separat aktivierbar. SMTP-Konfiguration unverändert.
+- Nachricht enthält Datum/Uhrzeit (Europe/Berlin), Fach, Produkt, Kategorie, Verkaufspreis, Einkaufspreis, Rohertrag, Status sowie Tagesumsatz und Tagesrohertrag für den Verkaufstag (Stand Versandzeitpunkt, getrennt nach Test/Echt). Fehlende Kosten bleiben offen. Ausgabeprobleme bei bezahlten Transaktionen werden ausdrücklich ausgewiesen.
+- Persistente Versandwarteschlange in SQLite (automatische Migration); kein SMTP-Netzwerkaufruf während Verkauf/Entriegelung. Wiederholung bei SMTP-Fehlern nach 1–10 Minuten. Eindeutiger Verkaufstoken verhindert doppelte Warteschlangeneinträge. Bei unklarem SMTP-Ergebnis oder Absturz direkt nach Versand kann eine Nachricht erneut zugestellt werden; SMTP bietet keine garantierte Exactly-once-Zustellung.
+- Keine nachträgliche Benachrichtigung alter Verkäufe. Deaktivieren verwirft wartende Nachrichten; bereits laufender SMTP-Versand kann noch abgeschlossen werden. Wartende Nachrichten verwenden aktuelle Empfängereinstellungen. Abrechnungsversand, CSV, Excel und PDF unverändert.
+- SMTP-Test und Testverkauf nach Update empfohlen. Python-Tests: python3 -m unittest discover -s tests -v.

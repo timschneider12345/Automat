@@ -22,6 +22,9 @@ def db():
     try:
         with c: yield c
     finally: c.close()
+@contextmanager
+def sale_mail_db():
+    with LOCK,db() as c: yield c
 def init():
     with db() as c:
         c.executescript('''CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY,name TEXT NOT NULL,category TEXT NOT NULL,cents INTEGER NOT NULL,age INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS slots(id INTEGER PRIMARY KEY,product INTEGER REFERENCES products(id),full INTEGER NOT NULL,price INTEGER,relay INTEGER NOT NULL,enabled INTEGER NOT NULL,sensor INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sales(token TEXT PRIMARY KEY,slot INTEGER,cents INTEGER,name TEXT,status TEXT,created TEXT DEFAULT CURRENT_TIMESTAMP); CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,slot INTEGER,message TEXT,created TEXT DEFAULT CURRENT_TIMESTAMP);''')
@@ -141,6 +144,7 @@ def worker(i,token,start):
                 sale=c.execute('SELECT test FROM sales WHERE token=?',(token,)).fetchone()
                 if sale and not sale['test'] and result=='Testverkauf abgeschlossen': result='Verkauf abgeschlossen'
                 c.execute('UPDATE sales SET status=? WHERE token=?',(result,token))
+                extras.queue_sale_mail(c,token)
             log(c,i,result); jobs.pop(i,None)
 def start_open(c,i,token=None):
     ready(i)
@@ -172,6 +176,7 @@ def payment_result(c,token,allow_open):
     if c.execute('SELECT 1 FROM sales WHERE payment_ref=?',(ref,)).fetchone():
         sumup.set_pending(c,None); return {'state':'review'}
     c.execute('INSERT INTO sales(token,slot,cents,name,status,cost,test,category,payment_ref,paid) VALUES(?,?,?,?,?,?,?,?,?,1)',(token,i,p['cents'],p['name'],'Bezahlt – Ausgabe prüfen',p['cost'],int(p['sandbox']),p['category'],ref))
+    extras.queue_sale_mail(c,token)
     sumup.set_pending(c,None)
     if not allow_open or p.get('cancelled') or token not in orders or orders[token]['expiry']<time.monotonic():
         orders.pop(token,None); log(c,i,'SumUp bezahlt – keine automatische Ausgabe, manuell klären'); return {'state':'review'}
@@ -366,7 +371,7 @@ class Handler(BaseHTTPRequestHandler):
                         extras.put(c,'test_enabled',enabled); log(c,0,'Testbetrieb '+('aktiviert' if enabled else 'deaktiviert')+' durch '+user['name']); c.commit()
                         self.respond(200,{'ok':True}); return
                     if p=='/api/mail-settings':
-                        extras.put(c,'mail',extras.validate_mail(d,extras.mail_settings(c))); c.commit(); self.respond(200,{'ok':True}); return
+                        extras.save_mail_settings(c,d); c.commit(); self.respond(200,{'ok':True}); return
                     if p=='/api/tech-open':
                         i=settings(c)['tech_slot']
                         row=next((x for x in slots(c) if x['id']==i),None)
@@ -518,7 +523,8 @@ if __name__=='__main__':
     configure()
     threading.Thread(target=light_loop,daemon=True).start()
     threading.Thread(target=extras.scheduler,args=(db,STOP),daemon=True).start()
-    print(f'WeinXpress V2.5.6 {MODE}\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin',flush=True)
+    threading.Thread(target=extras.sale_mail_worker,args=(sale_mail_db,STOP),daemon=True).start()
+    print(f'WeinXpress V2.5.7 {MODE}\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin',flush=True)
     server=ThreadingHTTPServer((a.host,a.port),Handler)
     kiosk_server=ThreadingHTTPServer(('127.0.0.1',a.port+1),Handler); kiosk_server.kiosk=True
     threading.Thread(target=kiosk_server.serve_forever,daemon=True).start()

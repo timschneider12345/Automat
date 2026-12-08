@@ -8,7 +8,7 @@ TZ=ZoneInfo('Europe/Berlin')
 GROUPS={'Fächer':{'slots':'Fächer anzeigen','refill':'Nachfüllen','open':'Verkaufsfächer öffnen','assign':'Fach / Produktzuordnung bearbeiten','tech':'Technikfach öffnen'},'Produkte':{'products':'Produkte anzeigen','edit':'Produkte bearbeiten','create':'Produkte erstellen','delete':'Produkte löschen','price':'Verkaufspreise ändern','cost':'Einkaufspreise einsehen und ändern'},'Buchhaltung':{'stats':'Statistiken einsehen','export':'Abrechnungen herunterladen','email':'Abrechnungen senden'},'Sonstiges':{'test':'Testbetrieb umschalten','ads':'Werbung verwalten','logs':'Protokoll einsehen'}}
 RIGHTS={k for group in GROUPS.values() for k in group}
 DEFAULT=['slots','refill','open','assign','products','edit','create','price']
-MAIL={'host':'','port':587,'security':'starttls','username':'','password':'','sender':'','recipient':'','auto':False,'interval':'monthly','format':'csv'}
+MAIL={'host':'','port':587,'security':'starttls','username':'','password':'','sender':'','recipient':'','auto':False,'interval':'monthly','format':'csv','sale_notify':False,'sale_recipient':'','sale_test':False}
 def can(user,key):
     return user['role']=='admin' or key in user.get('rights',[])
 def rights(c,name):
@@ -18,6 +18,7 @@ def migrate(c):
     for table,col,decl in [('accounts','permissions','TEXT'),('products','cost','INTEGER'),('sales','cost','INTEGER'),('sales','test','INTEGER NOT NULL DEFAULT 1'),('sales','fee','INTEGER'),('sales','payment_ref','TEXT'),('sales','category','TEXT'),('sales','paid','INTEGER NOT NULL DEFAULT 0')]:
         if col not in [r[1] for r in c.execute('PRAGMA table_info('+table+')')]:
             c.execute('ALTER TABLE '+table+' ADD COLUMN '+col+' '+decl)
+    c.execute('CREATE TABLE IF NOT EXISTS sale_mail_queue(token TEXT PRIMARY KEY, attempts INTEGER NOT NULL DEFAULT 0, next_try INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT "pending")')
 def setting(c,key,default):
     r=c.execute('SELECT value FROM settings WHERE key=?',(key,)).fetchone()
     return json.loads(r[0]) if r else default
@@ -26,15 +27,17 @@ def put(c,key,val):
 def mail_settings(c):
     return dict(MAIL,**setting(c,'mail',{}))
 def validate_mail(d,old):
+    old=dict(MAIL,**old)
     m={k:d.get(k,old[k]) for k in MAIL}
     if not m['password']: m['password']=old['password']
     if d.get('clear_password') is True: m['password']=''
-    if type(m['port'])!=int or not 1<=m['port']<=65535 or m['security'] not in ('starttls','ssl') or m['interval'] not in ('daily','weekly','monthly') or m['format'] not in ('csv','xlsx','pdf') or type(m['auto'])!=bool: raise ValueError('Ungültige Mail-Einstellungen')
-    for k in ('host','username','password','sender','recipient'):
+    if type(m['port'])!=int or not 1<=m['port']<=65535 or m['security'] not in ('starttls','ssl') or m['interval'] not in ('daily','weekly','monthly') or m['format'] not in ('csv','xlsx','pdf') or any(type(m[k]) is not bool for k in ('auto','sale_notify','sale_test')): raise ValueError('Ungültige Mail-Einstellungen')
+    for k in ('host','username','password','sender','recipient','sale_recipient'):
         if not isinstance(m[k],str) or len(m[k])>512 or '\n' in m[k] or '\r' in m[k]: raise ValueError('Ungültiges Mail-Feld')
-    for k in ('sender','recipient'):
+    for k in ('sender','recipient','sale_recipient'):
         if m[k] and ('@' not in m[k] or ',' in m[k] or ';' in m[k]): raise ValueError('Bitte einzelne E-Mail-Adresse eingeben')
     if m['auto'] and not all(m[k] for k in ('host','sender','recipient')): raise ValueError('SMTP und Empfänger zuerst einrichten')
+    if m['sale_notify'] and (not m['host'] or not m['sender'] or not (m['sale_recipient'] or m['recipient'])): raise ValueError('SMTP und Empfänger für Verkaufsbenachrichtigungen einrichten')
     return m
 def bounds(d):
     start=dt.date.fromisoformat(d['from']); end=dt.date.fromisoformat(d['to'])
@@ -102,16 +105,17 @@ def export(r,fmt,show_cost=True):
     if fmt=='pdf':
         return name,'application/pdf',report_pdf.render(r)
     raise ValueError('Unbekanntes Dateiformat')
-def send(m,recipient,attachment=None):
+def send(m,recipient,attachment=None,*,subject=None,body=None):
     if not m['host'] or not m['sender'] or not recipient or '@' not in recipient or any(x in recipient for x in ('\r','\n',',',';')):raise ValueError('SMTP und gültige Empfängeradresse erforderlich')
-    msg=EmailMessage();msg['From']=m['sender'];msg['To']=recipient;msg['Subject']='WeinXpress Abrechnung' if attachment else 'WeinXpress Test-E-Mail';msg.set_content('Die angeforderte Abrechnung ist beigefügt.' if attachment else 'SMTP-Verbindung erfolgreich.')
+    msg=EmailMessage();msg['From']=m['sender'];msg['To']=recipient;msg['Subject']=subject if subject is not None else ('WeinXpress Abrechnung' if attachment else 'WeinXpress Test-E-Mail');msg.set_content(body if body is not None else ('Die angeforderte Abrechnung ist beigefügt.' if attachment else 'SMTP-Verbindung erfolgreich.'))
     if attachment:
         name,ctype,data=attachment;major,minor=ctype.split(';')[0].split('/');msg.add_attachment(data,maintype=major,subtype=minor,filename=name)
     ctx=ssl.create_default_context()
     with (smtplib.SMTP_SSL(m['host'],m['port'],timeout=15,context=ctx) if m['security']=='ssl' else smtplib.SMTP(m['host'],m['port'],timeout=15)) as smtp:
         if m['security']=='starttls':smtp.starttls(context=ctx)
         if m['username']:smtp.login(m['username'],m['password'])
-        smtp.send_message(msg)
+        refused=smtp.send_message(msg)
+        if refused: raise smtplib.SMTPRecipientsRefused(refused)
 def previous_period(interval):
     today=dt.datetime.now(TZ).date()
     if interval=='daily':start=end=today-dt.timedelta(days=1)
@@ -133,3 +137,86 @@ def scheduler(db,stop):
         except Exception as e:
             print('Automatische Abrechnung fehlgeschlagen:',type(e).__name__,flush=True)
             if stop.wait(600):break
+
+
+def queue_sale_mail(c,token):
+    """Call inside the transaction that records the sale; no SMTP here."""
+    m=mail_settings(c)
+    if not m['sale_notify']:return
+    row=c.execute('SELECT test,paid,status FROM sales WHERE token=?',(token,)).fetchone()
+    if not row or (row['test'] and not m['sale_test']):return
+    if not row['paid'] and row['status']!='Testverkauf abgeschlossen':return
+    c.execute('INSERT OR IGNORE INTO sale_mail_queue(token) VALUES(?)',(token,))
+
+def sale_mail_content(c,row):
+    def euro(n):
+        return 'nicht erfasst' if n is None else f'{n/100:,.2f}'.replace(',','X').replace('.',',').replace('X','.')+' €'
+    when=dt.datetime.fromisoformat(row['created']).replace(tzinfo=dt.timezone.utc).astimezone(TZ)
+    day=str(when.date())
+    daily=report(c,{'from':day,'to':day,'test':bool(row['test'])},True)
+    is_test=bool(row['test'])
+    subject='WeinXpress – '+('TESTVERKAUF' if is_test else 'Neuer Verkauf')+' – '+euro(row['cents'])
+    status=row['status']
+    headline=('Testverkauf erfasst.' if is_test else 'Zahlung bestätigt.') if status not in ('Testverkauf abgeschlossen','Verkauf abgeschlossen') else ('Testverkauf abgeschlossen.' if is_test else 'Ein Produkt wurde erfolgreich verkauft.')
+    body='\n'.join([
+        'WeinXpress – '+('Testverkauf' if is_test else 'Neuer Verkauf'), '',headline,'',
+        'Datum: '+when.strftime('%d.%m.%Y'),'Uhrzeit: '+when.strftime('%H:%M')+' Uhr',
+        'Fach: '+str(row['slot']).zfill(2),'Produkt: '+row['name'],'Kategorie: '+(row['category'] or 'Nicht erfasst'),
+        'Verkaufspreis: '+euro(row['cents']),'Einkaufspreis: '+euro(row['cost']),
+        'Rohertrag: '+euro(row['cents']-row['cost'] if row['cost'] is not None else None),
+        'Status: '+status,'',
+        ('Tagesübersicht (Testverkäufe)' if is_test else 'Tagesübersicht (Echtverkäufe)'),
+        'Tageseinnahmen: '+euro(daily['total']),'Tagesgewinn (Rohertrag): '+euro(daily['gross']),
+        'Stand: Versandzeitpunkt, bezogen auf den Verkaufstag. Vor weiteren Kosten und Steuern.','',
+        'Automatische Benachrichtigung von WeinXpress'])
+    return subject,body
+
+def sale_mail_once(db):
+    """Single worker, durable queue. Never holds a DB transaction during SMTP."""
+    now=int(dt.datetime.now(dt.timezone.utc).timestamp())
+    with db() as c:
+        m=mail_settings(c)
+        if not m['sale_notify']:return False
+        # A paid sale with a running door job waits for the final status.
+        row=c.execute("""SELECT s.*, q.attempts FROM sale_mail_queue q JOIN sales s ON s.token=q.token
+                         WHERE q.state='pending' AND q.next_try<=? AND s.status NOT IN ('Vorbereitung','Entriegelung läuft')
+                         ORDER BY q.next_try,s.created,s.token LIMIT 1""",(now,)).fetchone()
+        if row is None:return False
+        token=row['token']
+        if row['test'] and not m['sale_test']:
+            c.execute("UPDATE sale_mail_queue SET state='cancelled' WHERE token=?",(token,));return True
+        recipient=m['sale_recipient'] or m['recipient']
+        subject,body=sale_mail_content(c,row)
+        slot=row['slot']; attempts=row['attempts']
+    try:
+        send(m,recipient,subject=subject,body=body)
+    except Exception as exc:
+        # Keep the transaction independent of delivery; retry later.
+        with db() as c:
+            c.execute("UPDATE sale_mail_queue SET attempts=attempts+1,next_try=? WHERE token=? AND state='pending'",(now+min(600,60*2**min(attempts,4)),token))
+            if attempts==0:c.execute('INSERT INTO events(slot,message) VALUES(?,?)',(slot,'Verkaufs-E-Mail fehlgeschlagen – erneuter Versuch folgt'))
+        print('Verkaufs-E-Mail fehlgeschlagen:',type(exc).__name__,flush=True)
+    else:
+        with db() as c:
+            c.execute("UPDATE sale_mail_queue SET state='sent' WHERE token=?",(token,))
+            c.execute('INSERT INTO events(slot,message) VALUES(?,?)',(slot,'Verkaufs-E-Mail versendet'))
+    return True
+
+def sale_mail_worker(db,stop):
+    while not stop.is_set():
+        try:
+            if sale_mail_once(db):
+                if stop.wait(.2):break
+                continue
+        except Exception as exc:
+            print('Verkaufsbenachrichtigung:',type(exc).__name__,flush=True)
+        if stop.wait(3):break
+
+def save_mail_settings(c,d):
+    m=validate_mail(d,mail_settings(c))
+    put(c,'mail',m)
+    # Disabling notifications discards outstanding unsent messages; never backfill.
+    if not m['sale_notify']:
+        c.execute("UPDATE sale_mail_queue SET state='cancelled' WHERE state='pending'")
+    elif not m['sale_test']:
+        c.execute("UPDATE sale_mail_queue SET state='cancelled' WHERE state='pending' AND token IN (SELECT token FROM sales WHERE test=1)")
