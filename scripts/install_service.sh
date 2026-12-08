@@ -5,14 +5,14 @@ APP_USER="$(id -un)"
 if [ "$APP_USER" = root ]; then echo "Bitte als normaler Raspberry-Benutzer starten."; exit 1; fi
 sudo tee /etc/systemd/system/weinxpress.service >/dev/null <<EOF
 [Unit]
-Description=WeinXpress V2 – interner Testbetrieb
+Description=WeinXpress V2.1 – interner Testbetrieb
 After=network.target
 
 [Service]
 Type=simple
 User=$APP_USER
 WorkingDirectory=$APP_DIR
-ExecStart=/usr/bin/python3 "$APP_DIR/server.py" --gpio
+ExecStart=/usr/bin/python3 "$APP_DIR/server.py" --gpio --host 0.0.0.0
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15

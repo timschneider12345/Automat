@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-import argparse, base64, hmac, json, os, secrets, signal, sqlite3, threading, time
+import argparse, json, os, secrets, signal, sqlite3, threading, time
+import accounts
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -8,7 +9,7 @@ DB=BASE/'weinxpress.sqlite3'
 LOCK=threading.RLock(); STOP=threading.Event(); orders={}; jobs={}; outputs={}; inputs={}
 PINS=[17,27,22,23,24,25,12,13,16,19,20,21]
 SENSORS=[4,5,6,7,8,9,10,11,14,15,18,26]
-MODE='simulate'; PASSWORD=''; hardware_error=''; active_settings={}
+MODE='simulate'; hardware_error=''; active_settings={}
 class Problem(Exception): pass
 @contextmanager
 def db():
@@ -116,19 +117,22 @@ def product_save(c,d):
     if not c.execute('UPDATE products SET name=?,category=?,cents=?,age=? WHERE id=?',(name,category,cents,age,i)).rowcount: raise Problem('Produkt nicht gefunden')
     return i
 class Handler(BaseHTTPRequestHandler):
-    def respond(self,status,data,ctype='application/json; charset=utf-8',challenge=False):
+    def respond(self,status,data,ctype='application/json; charset=utf-8',headers=None):
         b=data if isinstance(data,bytes) else json.dumps(data,ensure_ascii=False).encode()
         self.send_response(status); self.send_header('Content-Type',ctype); self.send_header('Content-Length',str(len(b))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('X-Frame-Options','DENY')
-        if challenge: self.send_header('WWW-Authenticate','Basic realm="WeinXpress Verwaltung"')
+        for k,v in (headers or {}).items(): self.send_header(k,v)
         self.end_headers(); self.wfile.write(b)
-    def auth(self):
-        expected='Basic '+base64.b64encode(('admin:'+PASSWORD).encode()).decode()
-        if not hmac.compare_digest(self.headers.get('Authorization',''),expected): self.respond(401,{'error':'Anmeldung erforderlich'},challenge=True); return False
-        return True
     def local(self): return self.client_address[0] in ('127.0.0.1','::1')
     def do_GET(self):
         p=self.path.split('?')[0]
-        if p in ('/','/admin','/api/state') and not self.auth(): return
+        if p in ('/','/admin','/api/state'):
+            with LOCK,db() as c: user=accounts.current(c,self.headers)
+            if not user:
+                if p=='/api/state': self.respond(401,{'error':'Anmeldung erforderlich'})
+                else: self.respond(303,{'ok':False},headers={'Location':'/login'})
+                return
+        if p=='/login':
+            self.respond(200,(BASE/'login.html').read_bytes(),'text/html; charset=utf-8'); return
         if p=='/display' and not self.local(): self.respond(403,{'error':'Kundendisplay nur lokal'}); return
         if p in ('/','/admin','/display'):
             self.respond(200,(BASE/('display.html' if p=='/display' else 'admin.html')).read_bytes(),'text/html; charset=utf-8'); return
@@ -139,19 +143,44 @@ class Handler(BaseHTTPRequestHandler):
                     try: s['closed']=closed(s['id']) if s['enabled'] else None
                     except Exception: s['closed']=None
                     s['busy']=s['id'] in jobs
-                self.respond(200,dict(slots=rows,products=[dict(r) for r in c.execute('SELECT * FROM products ORDER BY name')],settings=settings(c),sales=[dict(r) for r in c.execute('SELECT * FROM sales ORDER BY rowid DESC LIMIT 200')],events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')],mode=MODE,error=hardware_error,busy=bool(jobs))); return
+                user=accounts.current(c,self.headers)
+                if not user: self.respond(401,{'error':'Anmeldung erforderlich'}); return
+                admin=user['role']=='admin'
+                self.respond(200,dict(user=user,users=accounts.list_users(c) if admin else [],slots=rows,products=[dict(r) for r in c.execute('SELECT * FROM products ORDER BY name')],settings=settings(c) if admin else {},sales=[dict(r) for r in c.execute('SELECT * FROM sales ORDER BY rowid DESC LIMIT 200')] if admin else [],events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')] if admin else [],mode=MODE,error=hardware_error,busy=bool(jobs))); return
         self.respond(404,{'error':'Nicht gefunden'})
     def do_POST(self):
         p=self.path
         kiosk=p in ('/api/select','/api/cancel','/api/pay-test')
         if kiosk and not self.local(): self.respond(403,{'error':'Nur am lokalen Testdisplay'}); return
-        if not kiosk and not self.auth(): return
         if self.headers.get('Content-Type','').split(';')[0]!='application/json' or self.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none') or (self.headers.get('Origin') and self.headers['Origin']!='http://'+self.headers.get('Host','')): self.respond(403,{'error':'Anfrage abgelehnt'}); return
         try:
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<=32768: raise Problem('Ungültige Anfrage')
             d=json.loads(self.rfile.read(n)); now=time.monotonic()
             with LOCK,db() as c:
+                if p=='/api/login':
+                    token=accounts.login(c,d,self.client_address[0],self.headers)
+                    self.respond(200,{'ok':True},headers={'Set-Cookie':f'{accounts.COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={accounts.TTL}'}); return
+                if not kiosk:
+                    user=accounts.current(c,self.headers)
+                    if not user: self.respond(401,{'error':'Anmeldung erforderlich'}); return
+                    if p=='/api/logout':
+                        accounts.logout(self.headers)
+                        self.respond(200,{'ok':True},headers={'Set-Cookie':f'{accounts.COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'}); return
+                    if user['role']!='admin' and p not in ('/api/edit','/api/product','/api/refill','/api/open','/api/password'):
+                        self.respond(403,{'error':'Keine Berechtigung'}); return
+                    if p=='/api/password':
+                        accounts.change_password(c,user['name'],d); log(c,0,'Passwort geändert: '+user['name']); c.commit(); accounts.logout(self.headers)
+                        self.respond(200,{'ok':True},headers={'Set-Cookie':f'{accounts.COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'}); return
+                    if p=='/api/user-save':
+                        name=accounts.username(d['name'])
+                        if name==user['name']: raise Problem('Eigenes Passwort bitte unter Mein Konto ändern')
+                        if boolean(d['create']) != (accounts.lookup(c,name) is None): raise Problem('Benutzer existiert bereits oder wurde gelöscht')
+                        accounts.save_user(c,d); log(c,0,'Benutzer bearbeitet: '+name+' durch '+user['name']); c.commit()
+                        self.respond(200,{'ok':True}); return
+                    if p=='/api/user-delete':
+                        name=accounts.username(d['name']); accounts.delete_user(c,name,user['name']); log(c,0,'Benutzer gelöscht: '+name+' durch '+user['name']); c.commit()
+                        self.respond(200,{'ok':True}); return
                 for t in list(orders):
                     if orders[t]['expiry']<now: orders.pop(t)
                 rows={s['id']:s for s in slots(c)}
@@ -207,13 +236,10 @@ class Handler(BaseHTTPRequestHandler):
         except (Problem,ValueError,TypeError,KeyError,AttributeError,sqlite3.Error) as e: self.respond(400,{'error':str(e) or 'Ungültige Eingabe'})
         except Exception as e: self.respond(500,{'error':'Interner Fehler: '+str(e)})
 if __name__=='__main__':
-    parser=argparse.ArgumentParser(); group=parser.add_mutually_exclusive_group(required=True); group.add_argument('--gpio',action='store_true'); group.add_argument('--simulate',action='store_true'); parser.add_argument('--port',type=int,default=8080); parser.add_argument('--host',default='127.0.0.1'); a=parser.parse_args(); MODE='gpio' if a.gpio else 'simulate'; init()
-    password_file=BASE/'.admin-password'
-    if not password_file.exists():
-        fd=os.open(password_file,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-        with os.fdopen(fd,'w') as f: f.write(secrets.token_urlsafe(12))
-    PASSWORD=password_file.read_text().strip(); configure()
-    print(f'WeinXpress {MODE} – NUR TESTZAHLUNGEN\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin\nBenutzer: admin | Passwort: {PASSWORD}',flush=True)
+    os.umask(0o077)
+    parser=argparse.ArgumentParser(); group=parser.add_mutually_exclusive_group(required=True); group.add_argument('--gpio',action='store_true'); group.add_argument('--simulate',action='store_true'); parser.add_argument('--port',type=int,default=8080); parser.add_argument('--host',default='0.0.0.0',help='Verwaltung im lokalen Netzwerk; 127.0.0.1 nur lokal'); a=parser.parse_args(); MODE='gpio' if a.gpio else 'simulate'; init()
+    accounts.initialize(DB,BASE/'.admin-password'); configure()
+    print(f'WeinXpress {MODE} – NUR TESTZAHLUNGEN\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin',flush=True)
     server=ThreadingHTTPServer((a.host,a.port),Handler)
     def halt(*_): STOP.set(); threading.Thread(target=server.shutdown,daemon=True).start()
     signal.signal(signal.SIGTERM,halt); signal.signal(signal.SIGINT,halt)
