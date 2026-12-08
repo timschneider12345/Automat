@@ -33,5 +33,10 @@ document.addEventListener('pointermove',e=>{if(adLayer.hidden&&e.pointerType==='
 adVideo.addEventListener('error',()=>{if(!adLayer.hidden){endAd();adRetry=performance.now()+60000}});
 document.addEventListener('keydown',e=>{if(wake(e))return;if(view==='home'&&(/^[0-9]$/.test(e.key)||e.key==='Backspace')){e.preventDefault();key(e.key==='Backspace'?'⌫':e.key)}});
 async function pollMode(){try{const r=await fetch('/api/mode',{cache:'no-store',signal:AbortSignal.timeout(3500)});if(!r.ok)return;const m=await r.json();const changed=testEnabled!==m.test_enabled;testEnabled=m.test_enabled===true;document.querySelector('#test-banner').hidden=!testEnabled;document.body.classList.toggle('testing',testEnabled);if(changed&&view==='pay'&&order&&order.test!==testEnabled&&!busy)home()}catch(e){}}
+let lightSending=false,lightLastSent=-Infinity,lightQueued=false;
+async function lightActivity(){if(lightSending||performance.now()-lightLastSent<350){lightQueued=true;return}lightQueued=false;lightSending=true;lightLastSent=performance.now();try{await fetch('/api/light-activity',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(3000)})}catch(e){}finally{lightSending=false}}
+document.addEventListener('pointerdown',lightActivity,true);
+document.addEventListener('keydown',lightActivity,true);
+setInterval(()=>{if(lightQueued||view==='pay'||view==='done')lightActivity()},500);
 home();pollMode();pollAd();setInterval(pollAd,3000);setInterval(pollMode,2000);
 </script></html>

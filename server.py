@@ -3,6 +3,7 @@ import argparse, json, os, secrets, signal, sqlite3, threading, time
 import accounts
 import advertising
 import extras
+import v252
 import sumup_api as sumup
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +14,7 @@ LOCK=threading.RLock(); STOP=threading.Event(); orders={}; jobs={}; outputs={}; 
 PINS=[17,27,22,23,24,25,12,13,16,19,20,21]
 SENSORS=[4,5,6,7,8,9,10,11,14,15,18,26]
 MODE='simulate'; hardware_error=''; active_settings={}
+light_device=None; light_on=False; light_error=''; light_activity=None
 class Problem(Exception): pass
 @contextmanager
 def db():
@@ -26,12 +28,22 @@ def init():
         if not c.execute('SELECT 1 FROM slots LIMIT 1').fetchone():
             c.executemany('INSERT INTO products(id,name,category,cents,age) VALUES(?,?,?,?,?)',[(1,'Riesling trocken','Weißwein',790,16),(2,'Grauburgunder','Weißwein',890,16),(3,'Spätburgunder','Rotwein',990,16)])
             c.executemany('INSERT INTO slots VALUES(?,?,?,?,?,?,?)',[(i,(i-1)%3+1,int(i!=2),None,PINS[i-1],int(i<=2),SENSORS[i-1]) for i in range(1,13)])
-        for k,v in {'monitor':False,'active_low':True,'closed_low':True,'pulse':10,'tech_slot':0,'age_enabled':False,'test_enabled':True,'tech':{'enabled':False,'relay':2,'sensor':3,'monitor':False,'pulse':10}}.items(): c.execute('INSERT OR IGNORE INTO settings VALUES(?,?)',(k,json.dumps(v)))
+        for k,v in {'monitor':False,'active_low':True,'closed_low':True,'pulse':10,'tech_slot':0,'light':v252.DEFAULT,'age_enabled':False,'test_enabled':True,'tech':{'enabled':False,'relay':2,'sensor':3,'monitor':False,'pulse':10}}.items(): c.execute('INSERT OR IGNORE INTO settings VALUES(?,?)',(k,json.dumps(v)))
+        v252.migrate_categories(c)
         c.execute("UPDATE sales SET status='Unterbrochen – Bestand prüfen' WHERE status IN ('Entriegelung läuft','Vorbereitung')")
 def settings(c): return {r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings')}
 def slots(c): return [dict(r) for r in c.execute('SELECT s.*,p.name,p.category,p.age,p.cost,p.cents AS product_cents,COALESCE(s.price,p.cents) AS cents FROM slots s LEFT JOIN products p ON s.product=p.id ORDER BY s.id')]
 def log(c,i,msg): c.execute('INSERT INTO events(slot,message) VALUES(?,?)',(i,msg))
 def close_hardware():
+    global light_device,light_on
+    if light_device is not None:
+        try: light_device.off()
+        except Exception: pass
+        finally:
+            try: light_device.close()
+            except Exception: pass
+            light_device=None
+    light_on=False
     for device in outputs.values():
         try: device.off(); device.close()
         except Exception: pass
@@ -44,6 +56,7 @@ def configure():
     close_hardware(); hardware_error=''
     with db() as c: active_settings=settings(c); rows=slots(c)
 
+    configure_light(rows)
     if MODE=='simulate': return
     try:
         from gpiozero import OutputDevice, DigitalInputDevice
@@ -54,7 +67,41 @@ def configure():
             if s['enabled'] and monitored(s['id']):
                 inputs[s['id']]=DigitalInputDevice(s['sensor'],pull_up=active_settings['closed_low'])
     except Exception as e:
-        hardware_error=str(e); close_hardware(); print('GPIO FEHLER:',e,flush=True)
+        hardware_error=str(e); close_hardware(); configure_light(rows); print('GPIO FEHLER:',e,flush=True)
+def configure_light(rows):
+    global light_device,light_error,light_on
+    light_error=''; light_on=False
+    try:
+        m=v252.normalize_light(active_settings.get('light',v252.DEFAULT))
+        v252.check_pin(m,{s[k] for s in rows for k in ('relay','sensor')})
+        if m['enabled'] and MODE=='gpio':
+            from gpiozero import OutputDevice
+            light_device=OutputDevice(m['pin'],active_high=not m['active_low'],initial_value=False)
+        update_light()
+    except Exception as e: light_error=str(e); print('LICHT GPIO FEHLER:',e,flush=True)
+def update_light():
+    global light_on,light_error
+    m=active_settings.get('light',v252.DEFAULT)
+    wanted=v252.desired(m,v252.dt.datetime.now(v252.TZ),time.monotonic(),light_activity,bool(jobs))
+    if wanted==light_on:return
+    if MODE=='gpio' and light_device is None:
+        if wanted: light_error=light_error or 'Lichtrelais nicht verfügbar'
+        return
+    try:
+        if light_device is not None:
+            if wanted: light_device.on()
+            else: light_device.off()
+        light_on=wanted; light_error=''
+    except Exception as e: light_error=str(e)
+def light_loop():
+    while not STOP.wait(.5):
+        with LOCK:
+            try: update_light()
+            except Exception as e: print('LICHT FEHLER:',e,flush=True)
+def touch_light():
+    global light_activity
+    light_activity=time.monotonic()
+    update_light()
 def monitored(i): return active_settings['monitor']
 def pulse(i): return active_settings['pulse']
 def closed(i):
@@ -155,6 +202,8 @@ def require(user,key):
 def product_save(c,d,user):
     name=str(d['name']).strip(); category=str(d['category']).strip(); cents=integer(d['cents'],1,100000)
     if not name or len(name)>100 or len(category)>60: raise Problem('Ungültiges Produkt')
+    category=v252.category_name(category)
+    if category not in v252.categories(c): raise Problem('Kategorie zuerst in der Produktverwaltung anlegen')
     i=None if d.get('id') is None else integer(d['id'],1,2**31-1)
     old=c.execute('SELECT * FROM products WHERE id=?',(i,)).fetchone() if i is not None else None
     if i is not None and old is None: raise Problem('Produkt nicht gefunden')
@@ -237,11 +286,11 @@ class Handler(BaseHTTPRequestHandler):
                     dashboard['week']={str(today-extras.dt.timedelta(days=i)):week['daily'].get(str(today-extras.dt.timedelta(days=i)),0) for i in range(6,-1,-1)}
                     dashboard['today_count']=sum(1 for x in week['rows'] if x['created'][:10]==str(today) and (x['paid'] or x['status'] in ('Testverkauf abgeschlossen','Verkauf abgeschlossen')))
                 sale_rows=[dict(r) for r in c.execute('SELECT * FROM sales ORDER BY rowid DESC LIMIT 200')] if admin else []
-                self.respond(200,dict(test_enabled=cfg['test_enabled'],age_enabled=age_on,advertising=advertising.status() if extras.can(user,'ads') else {},user=user,permission_groups=extras.GROUPS,users=accounts.list_users(c) if admin else [],slots=rows if admin else sales_slots if extras.can(user,'slots') else [],products=products if extras.can(user,'products') or extras.can(user,'assign') else [],settings=cfg if admin else {},tech_enabled=any(x['id']==tech_id and x['enabled'] for x in rows),tech_slot=tech_id,dashboard=dashboard,sumup=sumup.public(c) if admin else {},payment_pending=bool(sumup.pending(c)) if admin else False,mail=m if admin else {'recipient':m['recipient']} if extras.can(user,'email') else {},sales=sale_rows,events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')] if extras.can(user,'logs') else [],mode=MODE,error=hardware_error,busy=bool(jobs))); return
+                self.respond(200,dict(test_enabled=cfg['test_enabled'],age_enabled=age_on,advertising=advertising.status() if extras.can(user,'ads') else {},user=user,permission_groups=extras.GROUPS,users=accounts.list_users(c) if admin else [],slots=rows if admin else sales_slots if extras.can(user,'slots') else [],products=products if extras.can(user,'products') or extras.can(user,'assign') else [],categories=v252.categories(c) if extras.can(user,'products') or extras.can(user,'assign') or admin else [],light_status={'on':light_on,'error':light_error} if admin else {},settings=cfg if admin else {},tech_enabled=any(x['id']==tech_id and x['enabled'] for x in rows),tech_slot=tech_id,dashboard=dashboard,sumup=sumup.public(c) if admin else {},payment_pending=bool(sumup.pending(c)) if admin else False,mail=m if admin else {'recipient':m['recipient']} if extras.can(user,'email') else {},sales=sale_rows,events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')] if extras.can(user,'logs') else [],mode=MODE,error=hardware_error,busy=bool(jobs))); return
         self.respond(404,{'error':'Nicht gefunden'})
     def do_POST(self):
         p=self.path
-        kiosk=p in ('/api/select','/api/cancel','/api/pay-test','/api/pay-start','/api/pay-status','/api/pay-cancel')
+        kiosk=p in ('/api/select','/api/cancel','/api/pay-test','/api/pay-start','/api/pay-status','/api/pay-cancel','/api/light-activity')
         if kiosk and not self.local(): self.respond(403,{'error':'Nur am lokalen Testdisplay'}); return
         if self.headers.get('Content-Type','').split(';')[0]!='application/json' or self.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none') or (self.headers.get('Origin') and self.headers['Origin']!='http://'+self.headers.get('Host','')): self.respond(403,{'error':'Anfrage abgelehnt'}); return
         try:
@@ -249,6 +298,9 @@ class Handler(BaseHTTPRequestHandler):
             limit=200000 if p=='/api/advertising/chunk' else 32768
             if not 0<n<=limit: raise Problem('Ungültige Anfrage')
             d=json.loads(self.rfile.read(n)); now=time.monotonic()
+            if p=='/api/light-activity':
+                with LOCK: touch_light()
+                self.respond(200,{'ok':True}); return
             if p in ('/api/report','/api/export','/api/report-mail','/api/mail-test'):
                 with LOCK,db() as c:
                     user=accounts.current(c,self.headers)
@@ -285,6 +337,13 @@ class Handler(BaseHTTPRequestHandler):
                         if p in needed: require(user,needed[p])
                         elif p.startswith('/api/advertising/'): require(user,'ads')
                         elif p not in ('/api/product','/api/password'): self.respond(403,{'error':'Keine Berechtigung'}); return
+                    if p in ('/api/category-create','/api/category-rename','/api/category-delete'):
+                        if user['role']!='admin': raise Problem('Keine Berechtigung')
+                        if sumup.pending(c): raise Problem('Offene SumUp-Zahlung zuerst klären')
+                        if p=='/api/category-create': v252.category_create(c,d['name'])
+                        elif p=='/api/category-rename': v252.category_rename(c,d['old'],d['name'])
+                        else: v252.category_delete(c,d['name'])
+                        orders.clear(); log(c,0,'Produktkategorie bearbeitet durch '+user['name']); c.commit(); self.respond(200,{'ok':True}); return
                     if p.startswith('/api/sumup-'):
                         if user['role']!='admin': raise Problem('Keine Berechtigung')
                         m=sumup.config(c)
@@ -350,6 +409,7 @@ class Handler(BaseHTTPRequestHandler):
                 rows={s['id']:s for s in slots(c)}
                 cfg=settings(c); tech_id=cfg['tech_slot']
                 if p=='/api/select':
+                    touch_light()
                     i=integer(d['id'],0,99); s=rows.get(i)
                     if not s or not s['enabled'] or i==tech_id: self.respond(200,{'state':'missing'}); return
                     if sumup.pending(c): raise Problem('Zahlung in Klärung – bitte später erneut versuchen')
@@ -438,6 +498,8 @@ class Handler(BaseHTTPRequestHandler):
                             pins.add(pin)
                         c.execute('UPDATE slots SET relay=?,sensor=?,enabled=? WHERE id=?',(relay,sensor,int(enabled),i))
                     if len(seen)!=12: raise Problem('Alle 12 Fächer erforderlich')
+                    light=v252.normalize_light(d.get('light',cfg.get('light',v252.DEFAULT))); v252.check_pin(light,pins)
+                    extras.put(c,'light',light)
                     new_tech=integer(d.get('tech_slot',tech_id),0,12); new_pulse=integer(d.get('pulse',cfg['pulse']),1,30)
                     if new_tech and new_tech!=tech_id:
                         if rows[new_tech]['full']: raise Problem('Technikfach zuerst leeren und als leer markieren')
@@ -458,8 +520,9 @@ if __name__=='__main__':
         pending=sumup.pending(c)
         if pending: pending['cancelled']=True; sumup.set_pending(c,pending)
     configure()
+    threading.Thread(target=light_loop,daemon=True).start()
     threading.Thread(target=extras.scheduler,args=(db,STOP),daemon=True).start()
-    print(f'WeinXpress V2.5.1 {MODE}\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin',flush=True)
+    print(f'WeinXpress V2.5.2 {MODE}\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin',flush=True)
     server=ThreadingHTTPServer((a.host,a.port),Handler)
     kiosk_server=ThreadingHTTPServer(('127.0.0.1',a.port+1),Handler); kiosk_server.kiosk=True
     threading.Thread(target=kiosk_server.serve_forever,daemon=True).start()
