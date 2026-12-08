@@ -1,4 +1,4 @@
 #!/bin/bash
+set -e
 cd "$(dirname "$0")/.."
-source .venv/bin/activate
-python app.py
+exec /usr/bin/python3 server.py --gpio

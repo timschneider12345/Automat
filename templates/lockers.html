@@ -1,4 +1,0 @@
-{% extends "base.html" %}{% block content %}
-<h1>Fächer</h1><div class="card"><table><tr><th>Fach</th><th>Modul</th><th>Slot</th><th>Produkt</th><th>Preis</th><th>Status</th><th>18+</th><th>Aktion</th></tr>
-{% for l in lockers %}<tr><td>{{l.locker_number}}</td><td>{{l.module_index}}</td><td>{{l.slot_number}}</td><td>{{l.product_name or '-'}}</td><td>{{"%.2f"|format(l.price_cents/100)}} €</td><td><span class="badge {{l.status}}">{{l.status}}</span></td><td>{{"Ja" if l.requires_age_check else "Nein"}}</td><td><a href="/lockers/{{l.id}}">Bearbeiten</a>{% if l.status=='SOLD_LOCKED' %}<form method="post" action="/lockers/{{l.id}}/refill" style="display:inline"><button class="small">Befüllt freigeben</button></form>{% endif %}</td></tr>{% endfor %}
-</table></div>{% endblock %}

@@ -1,27 +1,27 @@
 #!/bin/bash
-set -e
-
+set -euo pipefail
 APP_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-SERVICE_FILE="/etc/systemd/system/weinxpress.service"
-
-sudo tee "$SERVICE_FILE" > /dev/null <<EOF
+APP_USER="$(id -un)"
+if [ "$APP_USER" = root ]; then echo "Bitte als normaler Raspberry-Benutzer starten."; exit 1; fi
+sudo tee /etc/systemd/system/weinxpress.service >/dev/null <<EOF
 [Unit]
-Description=WeinXpress Automatensteuerung
+Description=WeinXpress V2 – interner Testbetrieb
 After=network.target
 
 [Service]
+Type=simple
+User=$APP_USER
 WorkingDirectory=$APP_DIR
-ExecStart=$APP_DIR/.venv/bin/python $APP_DIR/app.py
-Restart=always
-User=$USER
+ExecStart=/usr/bin/python3 "$APP_DIR/server.py" --gpio
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
 EOF
-
 sudo systemctl daemon-reload
 sudo systemctl enable weinxpress.service
 sudo systemctl restart weinxpress.service
-
-echo "Service installiert und gestartet."
-echo "Status: sudo systemctl status weinxpress"
+sudo systemctl status weinxpress.service --no-pager

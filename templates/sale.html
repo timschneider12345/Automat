@@ -1,5 +1,0 @@
-{% extends "base.html" %}{% block content %}
-<h1>Testverkauf / Diagnose</h1><p class="lead">Der echte Verkauf läuft über das Nextion-Display. Diese Seite ist nur für Service-Tests.</p>
-<div class="card"><form method="post" class="form"><label>Fachnummer<input type="number" name="locker_number" min="1" required placeholder="z. B. 1"></label><button>Testverkauf starten</button></form></div>
-<div class="card"><h2>Raspberry V1 Ablauf</h2><ol><li>Nextion sendet Fachnummer.</li><li>Raspberry prüft Fachstatus.</li><li>Zahlung ist in V1.1.4 simuliert.</li><li>Fach 1 oder 2 schaltet GPIO-Relais für 10 Sekunden.</li><li>Fach wird gesperrt bis zur Wiederbefüllung.</li></ol></div>
-{% endblock %}

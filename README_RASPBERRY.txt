@@ -1,53 +1,12 @@
-WeinXpress Raspberry V1.1.4
-
-Zweck:
-Diese Version ist die komplette Raspberry-Version zum Installieren und Testen.
-
-Enthalten:
-- Admin-Weboberfläche
-- Login / Rollenprüfung
-- Modulverwaltung
-- Fächerverwaltung
-- Verkaufshistorie
-- Benachrichtigungen / SMTP UI
-- Nextion-Seriellkommunikation vorbereitet
-- GPIO-Ansteuerung für 2 Testrelais
-- 10 Sekunden Relaisimpuls
-- Fach 1 -> GPIO 17
-- Fach 2 -> GPIO 27
-
-Start:
-1. ZIP auf Raspberry entpacken
-2. Im Projektordner:
-   chmod +x scripts/*.sh
-   ./scripts/install_pi.sh
-   ./scripts/start_pi.sh
-
-Browser:
-http://<IP-DES-RASPBERRY>:5000
-
-Login:
-admin / admin123
-benutzer / test123
-
-Nextion:
-- Standard-Port: /dev/serial0
-- Baudrate: 9600
-- Das Display kann senden:
-  1
-  FACH:1
-  locker=1
-
-Der Raspberry antwortet an Nextion-Komponente:
-status.txt="..."
-
-Relais:
-- Fach 1 -> GPIO 17
-- Fach 2 -> GPIO 27
-- Impulsdauer 10 Sekunden
-- Änderung in config.py
-
-Service installieren:
-./scripts/install_service.sh
-
-Danach startet WeinXpress automatisch beim Booten.
+WeinXpress V2 – interner Testbetrieb (keine echten Zahlungen, keine Altersprüfung).
+12 Fächer, HTML-Kundenoberfläche, Produktverwaltung, SQLite und echte GPIO-Relais.
+Fach 01: BCM17; Fach 02: BCM27. Die weiteren 10 Relais sind vorbereitet, standardmäßig deaktiviert. Türüberwachung standardmäßig aus. Relaisimpuls 10 Sekunden, Active Low als Voreinstellung.
+Vor Installation bisherigen Dienst stoppen und Daten/Projektordner sichern. Schlossversorgung trennen und Ruhepegel prüfen, bevor Relais aktiviert werden. Keine zwei GPIO-Programme gleichzeitig. GPIO nur über geeignete 3,3-V-kompatible Treiber; keine Fremdspannung an GPIO, keine Spule direkt anschließen.
+Installation als normaler Raspberry-Benutzer:
+  bash scripts/install_pi.sh
+  bash scripts/install_service.sh
+Display: http://localhost:8080/display
+Admin: http://localhost:8080/admin (Benutzer admin, Passwort: cat .admin-password)
+Kiosk: chromium --kiosk http://localhost:8080/display
+Die neue Datenbank weinxpress.sqlite3 ist getrennt von Altbeständen und wird nicht migriert. Datenbank und Passwort niemals auf GitHub hochladen. Server nur localhost; kein öffentlicher Betrieb, keine Netzwerkfreigabe. Testzahlungen öffnen echte Relais. Nur interne Tests mit unbeladenen Fächern. Die Türüberwachung prüft Öffnen/Schließen während des 15-Sekunden-Vorgangs, nicht kontinuierlich. Bei aktivierter Überwachung müssen alle aktivierten Fächer korrekt verdrahtet sein; SPI/UART-Pinkonflikte vor Aktivierung prüfen.
+Updates: Dienst stoppen, git pull --ff-only, Dienst erneut starten. Daten und Einstellungen vorher sichern. Systemdienst nur einmal neu installieren oder wenn er geändert wurde.

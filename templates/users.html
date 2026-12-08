@@ -1,7 +1,0 @@
-{% extends "base.html" %}{% block content %}
-<h1>Benutzer</h1>
-<div class="grid">
-  <div class="card"><h2>Benutzerliste</h2><table><tr><th>Benutzer</th><th>Rolle</th><th>Status</th></tr>{% for u in users %}<tr><td>{{ u.username }}</td><td>{{ "Administrator" if u.role == "admin" else "Benutzer" }}</td><td>{{ "Aktiv" if u.active else "Deaktiviert" }}</td></tr>{% endfor %}</table></div>
-  <div class="card"><h2>Benutzer anlegen</h2><form method="post" class="form"><label>Benutzername<input name="username" required></label><label>Passwort<input name="password" required></label><label>Rolle<select name="role"><option value="user">Benutzer</option><option value="admin">Administrator</option></select></label><button>Benutzer anlegen</button></form></div>
-</div>
-{% endblock %}

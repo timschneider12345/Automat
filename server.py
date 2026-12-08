@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+import argparse, base64, hmac, json, os, secrets, signal, sqlite3, threading, time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+BASE=Path(__file__).resolve().parent
+DB=BASE/'weinxpress.sqlite3'
+LOCK=threading.RLock(); STOP=threading.Event(); orders={}; jobs={}; outputs={}; inputs={}
+PINS=[17,27,22,23,24,25,12,13,16,19,20,21]
+SENSORS=[4,5,6,7,8,9,10,11,14,15,18,26]
+MODE='simulate'; PASSWORD=''; hardware_error=''; active_settings={}
+class Problem(Exception): pass
+@contextmanager
+def db():
+    c=sqlite3.connect(DB); c.row_factory=sqlite3.Row
+    try:
+        with c: yield c
+    finally: c.close()
+def init():
+    with db() as c:
+        c.executescript('''CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY,name TEXT NOT NULL,category TEXT NOT NULL,cents INTEGER NOT NULL,age INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS slots(id INTEGER PRIMARY KEY,product INTEGER REFERENCES products(id),full INTEGER NOT NULL,price INTEGER,relay INTEGER NOT NULL,enabled INTEGER NOT NULL,sensor INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sales(token TEXT PRIMARY KEY,slot INTEGER,cents INTEGER,name TEXT,status TEXT,created TEXT DEFAULT CURRENT_TIMESTAMP); CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,slot INTEGER,message TEXT,created TEXT DEFAULT CURRENT_TIMESTAMP);''')
+        if not c.execute('SELECT 1 FROM slots LIMIT 1').fetchone():
+            c.executemany('INSERT INTO products VALUES(?,?,?,?,?)',[(1,'Riesling trocken','Weißwein',790,16),(2,'Grauburgunder','Weißwein',890,16),(3,'Spätburgunder','Rotwein',990,16)])
+            c.executemany('INSERT INTO slots VALUES(?,?,?,?,?,?,?)',[(i,(i-1)%3+1,int(i!=2),None,PINS[i-1],int(i<=2),SENSORS[i-1]) for i in range(1,13)])
+        for k,v in {'monitor':False,'active_low':True,'closed_low':True,'pulse':10}.items(): c.execute('INSERT OR IGNORE INTO settings VALUES(?,?)',(k,json.dumps(v)))
+        c.execute("UPDATE sales SET status='Unterbrochen – Bestand prüfen' WHERE status IN ('Entriegelung läuft','Vorbereitung')")
+def settings(c): return {r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings')}
+def slots(c): return [dict(r) for r in c.execute('SELECT s.*,p.name,p.category,p.age,p.cents AS product_cents,COALESCE(s.price,p.cents) AS cents FROM slots s LEFT JOIN products p ON s.product=p.id ORDER BY s.id')]
+def log(c,i,msg): c.execute('INSERT INTO events(slot,message) VALUES(?,?)',(i,msg))
+def close_hardware():
+    for device in outputs.values():
+        try: device.off(); device.close()
+        except Exception: pass
+    for device in inputs.values():
+        try: device.close()
+        except Exception: pass
+    outputs.clear(); inputs.clear()
+def configure():
+    global active_settings,hardware_error
+    close_hardware(); hardware_error=''
+    with db() as c: active_settings=settings(c); rows=slots(c)
+    if MODE=='simulate': return
+    try:
+        from gpiozero import OutputDevice, DigitalInputDevice
+        for s in rows:
+            if s['enabled']:
+                outputs[s['id']]=OutputDevice(s['relay'],active_high=not active_settings['active_low'],initial_value=False)
+        if active_settings['monitor']:
+            for s in rows:
+                if s['enabled']:
+                    inputs[s['id']]=DigitalInputDevice(s['sensor'],pull_up=active_settings['closed_low'])
+    except Exception as e:
+        hardware_error=str(e); close_hardware(); print('GPIO FEHLER:',e,flush=True)
+def closed(i):
+    if not active_settings['monitor']: return None
+    if MODE=='simulate': return True
+    if i not in inputs: raise Problem('Türsensor nicht verfügbar')
+    # With pull-up, contact closed to GND makes is_active True; pull-down contact to 3.3V also True.
+    return bool(inputs[i].is_active)
+def ready(i):
+    if hardware_error: raise Problem('GPIO-Fehler: '+hardware_error)
+    if jobs: raise Problem('Ein Fach ist gerade in Bearbeitung')
+    if MODE=='gpio' and i not in outputs: raise Problem('Relais für dieses Fach noch nicht aktiviert')
+    if active_settings['monitor'] and not closed(i): raise Problem('Tür ist nicht geschlossen')
+def worker(i,token,start):
+    result='Testverkauf abgeschlossen' if token else 'Serviceöffnung beendet'
+    observed_open=False; observed_close=False; device=outputs.get(i)
+    try:
+        while not STOP.is_set() and time.monotonic()-start<15:
+            elapsed=time.monotonic()-start
+            if device and elapsed>=10: device.off()
+            if active_settings['monitor']:
+                state=closed(i) if MODE=='gpio' else not (1<elapsed<3)
+                if not state: observed_open=True; observed_close=False
+                elif observed_open: observed_close=True
+            if elapsed>=10 and (not active_settings['monitor'] or observed_close): break
+            STOP.wait(.05)
+        if STOP.is_set(): result='Unterbrochen – Bestand prüfen'
+        elif active_settings['monitor'] and not observed_open: result='Keine Türöffnung erkannt – Bestand prüfen'
+        elif active_settings['monitor'] and not observed_close: result='Tür nicht wieder geschlossen – Bestand prüfen'
+    except Exception as e: result='GPIO/Sensorfehler – Bestand prüfen: '+str(e)
+    finally:
+        if device:
+            try: device.off()
+            except Exception as e: result='Relais AUS fehlgeschlagen: '+str(e)
+        with LOCK,db() as c:
+            if token: c.execute('UPDATE sales SET status=? WHERE token=?',(result,token))
+            log(c,i,result); jobs.pop(i,None)
+def start_open(c,i,token=None):
+    ready(i)
+    device=outputs.get(i)
+    try:
+        if device: device.on()
+        start=time.monotonic()
+        if token:
+            c.execute('UPDATE slots SET full=0 WHERE id=?',(i,))
+            c.execute("UPDATE sales SET status='Entriegelung läuft' WHERE token=?",(token,))
+        log(c,i,'Relais EIN (10 s)' if device else 'SIMULATION: Entriegelung')
+        c.commit()
+        jobs[i]=threading.Thread(target=worker,args=(i,token,start),daemon=True); jobs[i].start()
+    except Exception:
+        if device: device.off()
+        jobs.pop(i,None); raise
+
+def integer(v,lo,hi):
+    if type(v)!=int or not lo<=v<=hi: raise Problem('Ungültiger Zahlenwert')
+    return v
+def boolean(v):
+    if type(v)!=bool: raise Problem('Ungültiger Schalterwert')
+    return v
+def product_save(c,d):
+    name=str(d['name']).strip(); category=str(d['category']).strip(); cents=integer(d['cents'],1,100000); age=integer(d['age'],0,18)
+    if not name or len(name)>100 or len(category)>60 or age not in (0,16,18): raise Problem('Ungültiges Produkt')
+    if d.get('id') is None: return c.execute('INSERT INTO products(name,category,cents,age) VALUES(?,?,?,?)',(name,category,cents,age)).lastrowid
+    i=integer(d['id'],1,2**31-1)
+    if not c.execute('UPDATE products SET name=?,category=?,cents=?,age=? WHERE id=?',(name,category,cents,age,i)).rowcount: raise Problem('Produkt nicht gefunden')
+    return i
+class Handler(BaseHTTPRequestHandler):
+    def respond(self,status,data,ctype='application/json; charset=utf-8',challenge=False):
+        b=data if isinstance(data,bytes) else json.dumps(data,ensure_ascii=False).encode()
+        self.send_response(status); self.send_header('Content-Type',ctype); self.send_header('Content-Length',str(len(b))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('X-Frame-Options','DENY')
+        if challenge: self.send_header('WWW-Authenticate','Basic realm="WeinXpress Verwaltung"')
+        self.end_headers(); self.wfile.write(b)
+    def auth(self):
+        expected='Basic '+base64.b64encode(('admin:'+PASSWORD).encode()).decode()
+        if not hmac.compare_digest(self.headers.get('Authorization',''),expected): self.respond(401,{'error':'Anmeldung erforderlich'},challenge=True); return False
+        return True
+    def local(self): return self.client_address[0] in ('127.0.0.1','::1')
+    def do_GET(self):
+        p=self.path.split('?')[0]
+        if p in ('/','/admin','/api/state') and not self.auth(): return
+        if p=='/display' and not self.local(): self.respond(403,{'error':'Kundendisplay nur lokal'}); return
+        if p in ('/','/admin','/display'):
+            self.respond(200,(BASE/('display.html' if p=='/display' else 'admin.html')).read_bytes(),'text/html; charset=utf-8'); return
+        if p=='/api/state':
+            with LOCK,db() as c:
+                rows=slots(c)
+                for s in rows:
+                    try: s['closed']=closed(s['id']) if s['enabled'] else None
+                    except Exception: s['closed']=None
+                    s['busy']=s['id'] in jobs
+                self.respond(200,dict(slots=rows,products=[dict(r) for r in c.execute('SELECT * FROM products ORDER BY name')],settings=settings(c),sales=[dict(r) for r in c.execute('SELECT * FROM sales ORDER BY rowid DESC LIMIT 200')],events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')],mode=MODE,error=hardware_error,busy=bool(jobs))); return
+        self.respond(404,{'error':'Nicht gefunden'})
+    def do_POST(self):
+        p=self.path
+        kiosk=p in ('/api/select','/api/cancel','/api/pay-test')
+        if kiosk and not self.local(): self.respond(403,{'error':'Nur am lokalen Testdisplay'}); return
+        if not kiosk and not self.auth(): return
+        if self.headers.get('Content-Type','').split(';')[0]!='application/json' or self.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none') or (self.headers.get('Origin') and self.headers['Origin']!='http://'+self.headers.get('Host','')): self.respond(403,{'error':'Anfrage abgelehnt'}); return
+        try:
+            n=int(self.headers.get('Content-Length','0'))
+            if not 0<n<=32768: raise Problem('Ungültige Anfrage')
+            d=json.loads(self.rfile.read(n)); now=time.monotonic()
+            with LOCK,db() as c:
+                for t in list(orders):
+                    if orders[t]['expiry']<now: orders.pop(t)
+                rows={s['id']:s for s in slots(c)}
+                if p=='/api/select':
+                    i=integer(d['id'],1,12); s=rows[i]
+                    if not s['full'] or s['product'] is None: self.respond(200,{'state':'empty'}); return
+                    ready(i); token=secrets.token_urlsafe(24); orders[token]=dict(id=i,cents=s['cents'],product=s['product'],expiry=now+120)
+                    self.respond(200,dict(state='pay',token=token,id=i,cents=s['cents'])); return
+                if p=='/api/cancel': orders.pop(str(d['token']),None)
+                elif p=='/api/pay-test':
+                    token=str(d['token']); o=orders.pop(token,None)
+                    if not o: raise Problem('Vorgang abgelaufen oder bereits verarbeitet')
+                    i=o['id']; s=rows[i]
+                    if not s['full'] or s['cents']!=o['cents'] or s['product']!=o['product']: raise Problem('Fach geändert – bitte neu wählen')
+                    ready(i)
+                    c.execute('INSERT INTO sales(token,slot,cents,name,status) VALUES(?,?,?,?,?)',(token,i,s['cents'],s['name'],'Vorbereitung')); c.commit()
+                    try: start_open(c,i,token)
+                    except Exception as e:
+                        c.execute('UPDATE sales SET status=? WHERE token=?',('Entriegelung fehlgeschlagen – Bestand prüfen',token)); c.commit(); raise Problem('Entriegelung fehlgeschlagen: '+str(e))
+                    self.respond(200,{'ok':True,'id':i,'mode':MODE}); return
+                elif p=='/api/edit':
+                    i=integer(d['id'],1,12)
+                    if i in jobs: raise Problem('Fach wird gerade geöffnet')
+                    pid=product_save(c,d['edit_product']) if d.get('edit_product') is not None else d.get('product')
+                    if pid is not None and not c.execute('SELECT 1 FROM products WHERE id=?',(integer(pid,1,2**31-1),)).fetchone(): raise Problem('Produkt unbekannt')
+                    full=boolean(d['full']); price=d.get('price')
+                    if price is not None: integer(price,1,100000)
+                    if full and pid is None: raise Problem('Bitte Produkt zuweisen')
+                    c.execute('UPDATE slots SET product=?,full=?,price=? WHERE id=?',(pid,int(full),price,i)); log(c,i,'Fach bearbeitet / Bestand '+('befüllt' if full else 'leer')); orders.clear()
+                elif p=='/api/product': product_save(c,d); orders.clear()
+                elif p=='/api/refill':
+                    ids=set(integer(i,1,12) for i in d['ids'])
+                    if any(i in jobs or rows[i]['product'] is None for i in ids): raise Problem('Fach in Bearbeitung oder ohne Produkt')
+                    for i in ids: c.execute('UPDATE slots SET full=1 WHERE id=?',(i,)); log(c,i,'Nachgefüllt')
+                    orders.clear()
+                elif p=='/api/open': start_open(c,integer(d['id'],1,12))
+                elif p=='/api/settings':
+                    if jobs: raise Problem('Zuerst laufende Entriegelung abwarten')
+                    config=d['slots']; seen=set(); pins=set(); monitor=boolean(d['monitor']); active_low=boolean(d['active_low']); closed_low=boolean(d['closed_low'])
+                    for s in config:
+                        i=integer(s['id'],1,12); relay=integer(s['relay'],2,27); sensor=integer(s['sensor'],2,27); enabled=boolean(s['enabled'])
+                        if i in seen: raise Problem('Doppeltes Fach')
+                        seen.add(i)
+                        for pin in (relay,sensor):
+                            if pin in pins: raise Problem('GPIO doppelt belegt: '+str(pin))
+                            pins.add(pin)
+                        c.execute('UPDATE slots SET relay=?,sensor=?,enabled=? WHERE id=?',(relay,sensor,int(enabled),i))
+                    if len(seen)!=12: raise Problem('Alle 12 Fächer erforderlich')
+                    for k,v in dict(monitor=monitor,active_low=active_low,closed_low=closed_low).items(): c.execute('UPDATE settings SET value=? WHERE key=?',(json.dumps(v),k))
+                    c.commit(); orders.clear(); configure(); log(c,0,'Hardwareeinstellungen geändert')
+                else: self.respond(404,{'error':'Nicht gefunden'}); return
+                c.commit(); self.respond(200,{'ok':True,'error':hardware_error or None})
+        except (Problem,ValueError,TypeError,KeyError,AttributeError,sqlite3.Error) as e: self.respond(400,{'error':str(e) or 'Ungültige Eingabe'})
+        except Exception as e: self.respond(500,{'error':'Interner Fehler: '+str(e)})
+if __name__=='__main__':
+    parser=argparse.ArgumentParser(); group=parser.add_mutually_exclusive_group(required=True); group.add_argument('--gpio',action='store_true'); group.add_argument('--simulate',action='store_true'); parser.add_argument('--port',type=int,default=8080); parser.add_argument('--host',default='127.0.0.1'); a=parser.parse_args(); MODE='gpio' if a.gpio else 'simulate'; init()
+    password_file=BASE/'.admin-password'
+    if not password_file.exists():
+        fd=os.open(password_file,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        with os.fdopen(fd,'w') as f: f.write(secrets.token_urlsafe(12))
+    PASSWORD=password_file.read_text().strip(); configure()
+    print(f'WeinXpress {MODE} – NUR TESTZAHLUNGEN\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin\nBenutzer: admin | Passwort: {PASSWORD}',flush=True)
+    server=ThreadingHTTPServer((a.host,a.port),Handler)
+    def halt(*_): STOP.set(); threading.Thread(target=server.shutdown,daemon=True).start()
+    signal.signal(signal.SIGTERM,halt); signal.signal(signal.SIGINT,halt)
+    try: server.serve_forever()
+    finally:
+        STOP.set()
+        for t in list(jobs.values()): t.join(timeout=2)
+        close_hardware(); server.server_close()
