@@ -14,7 +14,7 @@ def rights(c,name):
     row=c.execute('SELECT permissions FROM accounts WHERE name=?',(name,)).fetchone()
     return json.loads(row[0]) if row and row[0] is not None else DEFAULT[:]
 def migrate(c):
-    for table,col,decl in [('accounts','permissions','TEXT'),('products','cost','INTEGER'),('sales','cost','INTEGER'),('sales','test','INTEGER NOT NULL DEFAULT 1'),('sales','fee','INTEGER'),('sales','payment_ref','TEXT')]:
+    for table,col,decl in [('accounts','permissions','TEXT'),('products','cost','INTEGER'),('sales','cost','INTEGER'),('sales','test','INTEGER NOT NULL DEFAULT 1'),('sales','fee','INTEGER'),('sales','payment_ref','TEXT'),('sales','category','TEXT'),('sales','paid','INTEGER NOT NULL DEFAULT 0')]:
         if col not in [r[1] for r in c.execute('PRAGMA table_info('+table+')')]:
             c.execute('ALTER TABLE '+table+' ADD COLUMN '+col+' '+decl)
 def setting(c,key,default):
@@ -47,7 +47,7 @@ def report(c,d,show_cost=True):
     for r in rows:
         r['created']=dt.datetime.fromisoformat(r['created']).replace(tzinfo=dt.timezone.utc).astimezone(TZ).strftime('%Y-%m-%d %H:%M:%S')
         if not show_cost:r.pop('cost',None)
-    ok=[r for r in rows if r['status'] in ('Testverkauf abgeschlossen','Verkauf abgeschlossen')]
+    ok=[r for r in rows if r['paid'] or r['status'] in ('Testverkauf abgeschlossen','Verkauf abgeschlossen')]
     daily={}
     for r in ok: daily[r['created'][:10]]=daily.get(r['created'][:10],0)+r['cents']
     costs=sum(r['cost'] for r in ok) if show_cost and all(r.get('cost') is not None for r in ok) else None
@@ -56,11 +56,11 @@ def report(c,d,show_cost=True):
     return dict(rows=rows,count=len(ok),total=total,cost=costs,fees=fees,gross=total-costs if costs is not None else None,daily=daily,test=d.get('test',False),start=str(start),end=str(end))
 def matrix(r,show_cost=True):
     def eur(n): return '' if n is None else format(n/100,'.2f').replace('.',',')
-    head=['Transaktion','Datum (DE)','Fach','Produkt','Betrag EUR','Status','Modus','Gebühr EUR','Zahlungsreferenz']
+    head=['Verkaufstag','Produkt','Kategorie','Verkauf EUR','Uhrzeit','Fach','Status','Modus','Gebühr EUR','Transaktion','Zahlungsreferenz']
     if show_cost: head+=['Einkauf EUR','Rohertrag EUR']
     out=[head]
     for x in r['rows']:
-        row=[x['token'],x['created'],str(x['slot']),x['name'],eur(x['cents']),x['status'],'TEST' if r['test'] else 'REAL',eur(x['fee']),x['payment_ref'] or '']
+        row=[x['created'][:10],x['name'],x.get('category') or 'Nicht erfasst',eur(x['cents']),x['created'][11:],str(x['slot']),x['status'],'TEST' if r['test'] else 'REAL',eur(x['fee']),x['token'],x['payment_ref'] or '']
         if show_cost: row += [eur(x.get('cost')),eur(x['cents']-x['cost']) if x.get('cost') is not None else '']
         out.append(row)
     return out
@@ -85,21 +85,53 @@ def export(r,fmt,show_cost=True):
             z.writestr('xl/worksheets/sheet1.xml','<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'+''.join('<row r="'+str(i)+'">'+''.join(cell(x,j,i) for j,x in enumerate(row))+'</row>' for i,row in enumerate(rows,1))+'</sheetData></worksheet>')
         return name,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',b.getvalue()
     if fmt=='pdf':
-        lines=['WeinXpress | '+('TESTABRECHNUNG' if r['test'] else 'Abrechnung'),r['start']+' bis '+r['end'],'Abgeschlossene Verkäufe: '+str(r['count'])+' | Umsatz: '+format(r['total']/100,'.2f')+' EUR','Gebühren: '+(str(r['fees']/100)+' EUR' if r['fees'] is not None else 'nicht erfasst')]
-        if show_cost: lines+=['Rohertrag: '+(str(r['gross']/100)+' EUR' if r['gross'] is not None else 'nicht erfasst')]
-        lines+=[''] 
-        for row in rows[1:]:
-            import textwrap
-            for part in (' | '.join(row[:5]),' | '.join(row[5:])):
-                lines+=textwrap.wrap(part,100,break_long_words=True)
-            lines+=['']
-        objs=[b'',b'',b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>']; pages=[]
-        for i in range(0,len(lines),45):
-            stream=b'BT /F1 10 Tf 14 TL 35 800 Td\n'
-            for line in lines[i:i+45]:
-                v=line.encode('cp1252','replace').replace(b'\\',b'\\\\').replace(b'(',b'\\(').replace(b')',b'\\)')
-                stream+=b'('+v+b') Tj T*\n'
-            stream+=b'ET'; si=len(objs)+1;objs.append(b'<< /Length '+str(len(stream)).encode()+b' >>\nstream\n'+stream+b'\nendstream');pi=len(objs)+1;pages.append(pi);objs.append(f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents {si} 0 R >>'.encode())
+        def euro(n):return '–' if n is None else f'{n/100:,.2f}'.replace(',','X').replace('.',',').replace('X','.')+' EUR'
+        def counted(x):return x.get('paid') or x['status'] in ('Testverkauf abgeschlossen','Verkauf abgeschlossen')
+        objs=[b'',b'',b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>']; pages=[]; commands=[]; y=0
+        def rect(x,y,w,h,color):commands.append(f'{color} rg {x} {y} {w} {h} re f')
+        def txt(x,y,text,size=10,bold=False,color='0.19 0.14 0.16'):
+            v=str(text).encode('cp1252','replace').replace(b'\\',b'\\\\').replace(b'(',b'\\(').replace(b')',b'\\)').replace(b'\n',b' ').replace(b'\r',b' ')
+            commands.append(f'{color} rg BT /F{2 if bold else 1} {size} Tf {x} {y} Td '.encode()+b'('+v+b') Tj ET')
+        def finish():
+            rect(35,42,525,1,'0.8 0.76 0.77');txt(35,27,'WeinXpress | Automatisch erstellter Bericht',8);txt(505,27,'Seite '+str(len(pages)+1),8)
+            stream=b'\n'.join(x.encode() if isinstance(x,str) else x for x in commands)
+            si=len(objs)+1;objs.append(b'<< /Length '+str(len(stream)).encode()+b' >>\nstream\n'+stream+b'\nendstream');pi=len(objs)+1;pages.append(pi);objs.append(f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {si} 0 R >>'.encode());commands.clear()
+        def header(first=False):
+            nonlocal y
+            rect(0,760,595,82,'0.408 0.157 0.243');txt(35,801,'WeinXpress',27,True,'1 1 1');txt(36,780,'VINOTHEK  |  24/7',11,False,'1 1 1')
+            txt(35,730,'TESTABRECHNUNG' if r['test'] else 'Verkaufsabrechnung',20,True);txt(35,710,r['start']+' bis '+r['end'],11)
+            y=680
+            if first:
+                cards=[('Umsatz',euro(r['total'])),('Verkäufe',r['count']),('Wareneinsatz',euro(r['cost']))] if show_cost else [('Umsatz',euro(r['total'])),('Verkäufe',r['count'])]
+                for i,(k,v) in enumerate(cards):rect(35+i*177,620,165,65,'0.96 0.93 0.92');txt(45+i*177,663,k,10);txt(45+i*177,638,v,16,True)
+                if show_cost:txt(35,598,'Rohertrag: '+euro(r['gross'])+'   |   Gebühren: '+euro(r['fees'])+'   |   Nach Gebühren: '+euro(r['gross']-r['fees'] if r['gross'] is not None and r['fees'] is not None else None),10)
+                y=575
+            rect(35,y-24,525,24,'0.408 0.157 0.243')
+            for x,label in [(42,'Produkt'),(260,'Kategorie'),(375,'Verkauf')]+([(440,'Einkauf'),(505,'Ertrag')] if show_cost else []):txt(x,y-16,label,9,True,'1 1 1')
+            y-=32
+        def room(n):
+            if y-n<65:finish();header()
+        header(True)
+        groups={}
+        for x in r['rows']:groups.setdefault(x['created'][:10],[]).append(x)
+        for day,items in groups.items():
+            room(45);rect(35,y-20,525,20,'0.92 0.87 0.89');txt(42,y-14,day[8:10]+'.'+day[5:7]+'.'+day[:4],11,True);y-=25
+            total=0; costs=[]
+            for j,x in enumerate(items):
+                room(40)
+                if j%2==0:rect(35,y-18,525,18,'0.98 0.97 0.96')
+                txt(42,y-12,x['name'][:38],9);txt(260,y-12,(x.get('category') or 'Nicht erfasst')[:20],9);txt(375,y-12,euro(x['cents']),9)
+                if show_cost:txt(440,y-12,euro(x.get('cost')),9);txt(505,y-12,euro(x['cents']-x['cost'] if x.get('cost') is not None else None),9)
+                y-=20
+                if counted(x):total+=x['cents'];costs.append(x.get('cost'))
+                if x['status'] not in ('Testverkauf abgeschlossen','Verkauf abgeschlossen'):
+                    room(16);txt(42,y-10,x['status'][:88],8);y-=14
+            room(25);rect(35,y-19,525,19,'0.94 0.91 0.92');txt(42,y-13,'Tagessumme',10,True);txt(375,y-13,euro(total),9,True)
+            if show_cost:
+                cost=sum(costs) if all(v is not None for v in costs) else None;txt(440,y-13,euro(cost),9,True);txt(505,y-13,euro(total-cost if cost is not None else None),9,True)
+            y-=30
+        room(42);rect(35,y-28,525,28,'0.408 0.157 0.243');txt(45,y-18,'Gesamtumsatz',12,True,'1 1 1');txt(375,y-18,euro(r['total']),12,True,'1 1 1');y-=38
+        finish()
         objs[0]=b'<< /Type /Catalog /Pages 2 0 R >>';objs[1]=('<< /Type /Pages /Count '+str(len(pages))+' /Kids ['+' '.join(str(p)+' 0 R' for p in pages)+'] >>').encode();out=b'%PDF-1.4\n';offsets=[0]
         for i,obj in enumerate(objs,1):offsets.append(len(out));out+=str(i).encode()+b' 0 obj\n'+obj+b'\nendobj\n'
         pos=len(out);out+=b'xref\n0 '+str(len(offsets)).encode()+b'\n0000000000 65535 f \n'+b''.join(f'{o:010d} 00000 n \n'.encode() for o in offsets[1:])+f'trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{pos}\n%%EOF\n'.encode()

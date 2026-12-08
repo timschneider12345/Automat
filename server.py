@@ -3,6 +3,7 @@ import argparse, json, os, secrets, signal, sqlite3, threading, time
 import accounts
 import advertising
 import extras
+import sumup_api as sumup
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,7 +26,7 @@ def init():
         if not c.execute('SELECT 1 FROM slots LIMIT 1').fetchone():
             c.executemany('INSERT INTO products(id,name,category,cents,age) VALUES(?,?,?,?,?)',[(1,'Riesling trocken','Weißwein',790,16),(2,'Grauburgunder','Weißwein',890,16),(3,'Spätburgunder','Rotwein',990,16)])
             c.executemany('INSERT INTO slots VALUES(?,?,?,?,?,?,?)',[(i,(i-1)%3+1,int(i!=2),None,PINS[i-1],int(i<=2),SENSORS[i-1]) for i in range(1,13)])
-        for k,v in {'monitor':False,'active_low':True,'closed_low':True,'pulse':10,'age_enabled':False,'test_enabled':True,'tech':{'enabled':False,'relay':2,'sensor':3,'monitor':False,'pulse':10}}.items(): c.execute('INSERT OR IGNORE INTO settings VALUES(?,?)',(k,json.dumps(v)))
+        for k,v in {'monitor':False,'active_low':True,'closed_low':True,'pulse':10,'tech_slot':0,'age_enabled':False,'test_enabled':True,'tech':{'enabled':False,'relay':2,'sensor':3,'monitor':False,'pulse':10}}.items(): c.execute('INSERT OR IGNORE INTO settings VALUES(?,?)',(k,json.dumps(v)))
         c.execute("UPDATE sales SET status='Unterbrochen – Bestand prüfen' WHERE status IN ('Entriegelung läuft','Vorbereitung')")
 def settings(c): return {r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings')}
 def slots(c): return [dict(r) for r in c.execute('SELECT s.*,p.name,p.category,p.age,p.cost,p.cents AS product_cents,COALESCE(s.price,p.cents) AS cents FROM slots s LEFT JOIN products p ON s.product=p.id ORDER BY s.id')]
@@ -42,7 +43,7 @@ def configure():
     global active_settings,hardware_error
     close_hardware(); hardware_error=''
     with db() as c: active_settings=settings(c); rows=slots(c)
-    tech=active_settings['tech']; rows.append(dict(tech,id=0))
+
     if MODE=='simulate': return
     try:
         from gpiozero import OutputDevice, DigitalInputDevice
@@ -54,8 +55,8 @@ def configure():
                 inputs[s['id']]=DigitalInputDevice(s['sensor'],pull_up=active_settings['closed_low'])
     except Exception as e:
         hardware_error=str(e); close_hardware(); print('GPIO FEHLER:',e,flush=True)
-def monitored(i): return active_settings['tech']['monitor'] if i==0 else active_settings['monitor']
-def pulse(i): return active_settings['tech']['pulse'] if i==0 else 10
+def monitored(i): return active_settings['monitor']
+def pulse(i): return active_settings['pulse']
 def closed(i):
     if not monitored(i): return None
     if MODE=='simulate': return True
@@ -89,7 +90,10 @@ def worker(i,token,start):
             try: device.off()
             except Exception as e: result='Relais AUS fehlgeschlagen: '+str(e)
         with LOCK,db() as c:
-            if token: c.execute('UPDATE sales SET status=? WHERE token=?',(result,token))
+            if token:
+                sale=c.execute('SELECT test FROM sales WHERE token=?',(token,)).fetchone()
+                if sale and not sale['test'] and result=='Testverkauf abgeschlossen': result='Verkauf abgeschlossen'
+                c.execute('UPDATE sales SET status=? WHERE token=?',(result,token))
             log(c,i,result); jobs.pop(i,None)
 def start_open(c,i,token=None):
     ready(i)
@@ -107,6 +111,31 @@ def start_open(c,i,token=None):
         if device: device.off()
         jobs.pop(i,None); raise
 
+def payment_result(c,token,allow_open):
+    p=sumup.pending(c)
+    if not p or p['token']!=token: raise Problem('Zahlungsvorgang nicht gefunden')
+    m=sumup.config(c)
+    try: t=sumup.transaction(m,p.get('client'),token)
+    except sumup.APIError: return {'state':'pending'}
+    if not t or t.get('status')=='PENDING': return {'state':'pending'}
+    if t.get('status') in ('FAILED','CANCELLED'):
+        sumup.set_pending(c,None); orders.pop(token,None); log(c,p['id'],'SumUp Zahlung fehlgeschlagen oder abgebrochen'); return {'state':'failed'}
+    if not sumup.verified(m,t,p['cents']): return {'state':'review'}
+    ref=t['id']; i=p['id']
+    if c.execute('SELECT 1 FROM sales WHERE payment_ref=?',(ref,)).fetchone():
+        sumup.set_pending(c,None); return {'state':'review'}
+    c.execute('INSERT INTO sales(token,slot,cents,name,status,cost,test,category,payment_ref,paid) VALUES(?,?,?,?,?,?,?,?,?,1)',(token,i,p['cents'],p['name'],'Bezahlt – Ausgabe prüfen',p['cost'],int(p['sandbox']),p['category'],ref))
+    sumup.set_pending(c,None)
+    if not allow_open or p.get('cancelled') or token not in orders or orders[token]['expiry']<time.monotonic():
+        orders.pop(token,None); log(c,i,'SumUp bezahlt – keine automatische Ausgabe, manuell klären'); return {'state':'review'}
+    orders.pop(token,None)
+    try:
+        row=next(x for x in slots(c) if x['id']==i)
+        if not row['enabled'] or not row['full'] or row['product']!=p['product'] or row['cents']!=p['cents'] or i==settings(c)['tech_slot']:raise Problem('Fach geändert')
+        check_age(c,row); start_open(c,i,token)
+    except Exception:
+        c.execute('UPDATE sales SET status=? WHERE token=?',('Bezahlt – Ausgabe prüfen',token)); log(c,i,'Zahlung bestätigt, Ausgabe fehlgeschlagen'); return {'state':'review'}
+    return dict(state='done',id=i,mode=MODE,duration=max(15,pulse(i)+5))
 def integer(v,lo,hi):
     if type(v)!=int or not lo<=v<=hi: raise Problem('Ungültiger Zahlenwert')
     return v
@@ -193,19 +222,26 @@ class Handler(BaseHTTPRequestHandler):
                 if not user: self.respond(401,{'error':'Anmeldung erforderlich'}); return
                 admin=user['role']=='admin'
                 cfg=settings(c); m=extras.mail_settings(c); m.pop('password',None)
-                cfg.pop('mail',None); cfg.pop('mail_last',None)
+                cfg.pop('mail',None); cfg.pop('mail_last',None); cfg.pop('sumup',None); cfg.pop('payment_pending',None)
                 age_on=age_enabled(c)
                 products=[dict(r) for r in c.execute('SELECT * FROM products ORDER BY name')]
                 if not age_on:
                     for item in rows+products: item.pop('age',None)
                 if not extras.can(user,'cost'):
                     for item in rows+products: item.pop('cost',None)
+                tech_id=cfg['tech_slot']; sales_slots=[x for x in rows if x['id']!=tech_id]
+                today=extras.dt.datetime.now(extras.TZ).date(); period={'from':str(today.replace(day=1)),'to':str(today),'test':cfg['test_enabled']}
+                dashboard=extras.report(c,period,False) if extras.can(user,'stats') else {}; dashboard.pop('rows',None)
+                if extras.can(user,'stats'):
+                    week=extras.report(c,{'from':str(today-extras.dt.timedelta(days=6)),'to':str(today),'test':cfg['test_enabled']},False)
+                    dashboard['week']={str(today-extras.dt.timedelta(days=i)):week['daily'].get(str(today-extras.dt.timedelta(days=i)),0) for i in range(6,-1,-1)}
+                    dashboard['today_count']=sum(1 for x in week['rows'] if x['created'][:10]==str(today) and (x['paid'] or x['status'] in ('Testverkauf abgeschlossen','Verkauf abgeschlossen')))
                 sale_rows=[dict(r) for r in c.execute('SELECT * FROM sales ORDER BY rowid DESC LIMIT 200')] if admin else []
-                self.respond(200,dict(test_enabled=cfg['test_enabled'],age_enabled=age_on,advertising=advertising.status() if extras.can(user,'ads') else {},user=user,permission_groups=extras.GROUPS,users=accounts.list_users(c) if admin else [],slots=rows if extras.can(user,'slots') else [],products=products if extras.can(user,'products') or extras.can(user,'assign') else [],settings=cfg if admin else {},tech_enabled=cfg['tech']['enabled'],mail=m if admin else {'recipient':m['recipient']} if extras.can(user,'email') else {},sales=sale_rows,events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')] if extras.can(user,'logs') else [],mode=MODE,error=hardware_error,busy=bool(jobs))); return
+                self.respond(200,dict(test_enabled=cfg['test_enabled'],age_enabled=age_on,advertising=advertising.status() if extras.can(user,'ads') else {},user=user,permission_groups=extras.GROUPS,users=accounts.list_users(c) if admin else [],slots=rows if admin else sales_slots if extras.can(user,'slots') else [],products=products if extras.can(user,'products') or extras.can(user,'assign') else [],settings=cfg if admin else {},tech_enabled=any(x['id']==tech_id and x['enabled'] for x in rows),tech_slot=tech_id,dashboard=dashboard,sumup=sumup.public(c) if admin else {},payment_pending=bool(sumup.pending(c)) if admin else False,mail=m if admin else {'recipient':m['recipient']} if extras.can(user,'email') else {},sales=sale_rows,events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')] if extras.can(user,'logs') else [],mode=MODE,error=hardware_error,busy=bool(jobs))); return
         self.respond(404,{'error':'Nicht gefunden'})
     def do_POST(self):
         p=self.path
-        kiosk=p in ('/api/select','/api/cancel','/api/pay-test')
+        kiosk=p in ('/api/select','/api/cancel','/api/pay-test','/api/pay-start','/api/pay-status','/api/pay-cancel')
         if kiosk and not self.local(): self.respond(403,{'error':'Nur am lokalen Testdisplay'}); return
         if self.headers.get('Content-Type','').split(';')[0]!='application/json' or self.headers.get('Sec-Fetch-Site') not in (None,'same-origin','none') or (self.headers.get('Origin') and self.headers['Origin']!='http://'+self.headers.get('Host','')): self.respond(403,{'error':'Anfrage abgelehnt'}); return
         try:
@@ -249,6 +285,24 @@ class Handler(BaseHTTPRequestHandler):
                         if p in needed: require(user,needed[p])
                         elif p.startswith('/api/advertising/'): require(user,'ads')
                         elif p not in ('/api/product','/api/password'): self.respond(403,{'error':'Keine Berechtigung'}); return
+                    if p.startswith('/api/sumup-'):
+                        if user['role']!='admin': raise Problem('Keine Berechtigung')
+                        m=sumup.config(c)
+                        if p=='/api/sumup-review':
+                            pending=sumup.pending(c)
+                            result=payment_result(c,pending['token'],False) if pending else {'state':'none'}
+                        elif p=='/api/sumup-check':
+                            result=sumup.call(m,'GET',sumup.reader(m)+'/status' if m['reader'] else sumup.readers(m))
+                        else:
+                            if jobs or sumup.pending(c): raise Problem('Zuerst laufende Zahlung beenden')
+                            if p=='/api/sumup-save': sumup.save(c,d); result=sumup.public(c)
+                            elif p=='/api/sumup-pair': result=sumup.pair(c,d['code'])
+                            elif p=='/api/sumup-unpair':
+                                sumup.call(m,'DELETE',sumup.reader(m)); m['reader']=''; extras.put(c,'sumup',m); result=sumup.public(c)
+                            else: raise Problem('Unbekannte Aktion')
+                            orders.clear()
+                        c.commit(); self.respond(200,result); return
+                    if sumup.pending(c) and p in ('/api/test-mode','/api/age-settings','/api/edit','/api/refill','/api/open','/api/product','/api/product-delete','/api/settings','/api/tech-open','/api/tech-settings'): raise Problem('Offene SumUp-Zahlung zuerst klären')
                     if p=='/api/test-mode':
                         enabled=boolean(d['enabled'])
                         for t in list(orders):
@@ -258,16 +312,11 @@ class Handler(BaseHTTPRequestHandler):
                         self.respond(200,{'ok':True}); return
                     if p=='/api/mail-settings':
                         extras.put(c,'mail',extras.validate_mail(d,extras.mail_settings(c))); c.commit(); self.respond(200,{'ok':True}); return
-                    if p=='/api/tech-settings':
-                        if jobs: raise Problem('Zuerst laufende Entriegelung abwarten')
-                        tech={'enabled':boolean(d['enabled']),'relay':integer(d['relay'],2,27),'sensor':integer(d['sensor'],2,27),'monitor':boolean(d['monitor']),'pulse':integer(d['pulse'],1,30)}
-                        pins={x[k] for x in slots(c) for k in ('relay','sensor')}
-                        if tech['relay']==tech['sensor'] or pins.intersection((tech['relay'],tech['sensor'])): raise Problem('GPIO doppelt belegt')
-                        extras.put(c,'tech',tech); c.commit(); orders.clear(); configure(); log(c,0,'Technikfach konfiguriert durch '+user['name']); c.commit()
-                        self.respond(200,{'ok':True,'error':hardware_error or None}); return
                     if p=='/api/tech-open':
-                        if not settings(c)['tech']['enabled']: raise Problem('Technikfach deaktiviert')
-                        ready(0); log(c,0,'Technikfach entriegelt durch '+user['name']); start_open(c,0); self.respond(200,{'ok':True}); return
+                        i=settings(c)['tech_slot']
+                        row=next((x for x in slots(c) if x['id']==i),None)
+                        if not row or not row['enabled']: raise Problem('Technikfach nicht zugeordnet oder deaktiviert')
+                        ready(i); log(c,i,'Technikfach entriegelt durch '+user['name']); start_open(c,i); self.respond(200,{'ok':True}); return
                     if p.startswith('/api/advertising/'):
                         action=p.rsplit('/',1)[-1]; owner=accounts.cookie_token(self.headers)
                         if action=='begin': result=advertising.begin(d,owner)
@@ -299,28 +348,61 @@ class Handler(BaseHTTPRequestHandler):
                 for t in list(orders):
                     if orders[t]['expiry']<now: orders.pop(t)
                 rows={s['id']:s for s in slots(c)}
+                cfg=settings(c); tech_id=cfg['tech_slot']
                 if p=='/api/select':
                     i=integer(d['id'],0,99); s=rows.get(i)
-                    if not s or not s['enabled']: self.respond(200,{'state':'missing'}); return
-                    if not settings(c)['test_enabled']: raise Problem('Verkaufsbetrieb noch nicht freigegeben')
+                    if not s or not s['enabled'] or i==tech_id: self.respond(200,{'state':'missing'}); return
+                    if sumup.pending(c): raise Problem('Zahlung in Klärung – bitte später erneut versuchen')
                     if not s['full'] or s['product'] is None: self.respond(200,{'state':'empty'}); return
-                    check_age(c,s); ready(i); token=secrets.token_urlsafe(24); orders[token]=dict(id=i,cents=s['cents'],product=s['product'],expiry=now+120)
-                    self.respond(200,dict(state='pay',token=token,id=i,cents=s['cents'])); return
-                if p=='/api/cancel': orders.pop(str(d['token']),None)
+                    check_age(c,s); ready(i); token=secrets.token_urlsafe(24); orders[token]=dict(id=i,cents=s['cents'],product=s['product'],expiry=now+180,test=cfg['test_enabled'])
+                    self.respond(200,dict(state='pay',token=token,id=i,cents=s['cents'],name=s['name'],test=cfg['test_enabled'],terminal=bool(sumup.config(c)['reader']),sandbox=sumup.config(c)['sandbox'])); return
+                if p=='/api/pay-start':
+                    token=str(d['token']); o=orders.get(token); m=sumup.config(c)
+                    if cfg['test_enabled'] or not o or o['test'] or sumup.pending(c): raise Problem('Zahlung nicht möglich')
+                    if not m['reader'] or not m['api_key']: raise Problem('Zahlungsterminal nicht verfügbar')
+                    i=o['id']; s=rows[i]
+                    if i==tech_id or not s['enabled'] or not s['full'] or s['product']!=o['product'] or s['cents']!=o['cents']:raise Problem('Fach geändert')
+                    check_age(c,s); ready(i)
+                    if not m['sandbox'] and (MODE!='gpio' or s['age']!=0): raise Problem('Live-Zahlung nicht freigegeben: Hardware bzw. Altersprüfung fehlt')
+                    if not m['app_id'] or not m['affiliate_key']: raise Problem('SumUp Affiliate-Zugang fehlt')
+                    pending=dict(token=token,id=i,product=s['product'],cents=s['cents'],name=s['name'],category=s['category'],cost=s['cost'],sandbox=m['sandbox'],client=None,cancelled=False)
+                    sumup.set_pending(c,pending)
+                    try:
+                        pending['client']=sumup.start(m,s['cents'],token)
+                        sumup.set_pending(c,pending)
+                    except sumup.APIError as e:
+                        if e.status in (400,401,403,404,409,422): sumup.set_pending(c,None); orders.pop(token,None); raise Problem('Zahlungsterminal nicht verfügbar')
+                        pending['cancelled']=True; sumup.set_pending(c,pending); raise Problem('Zahlungsstatus unklar – bitte Service kontaktieren')
+                    except Exception:
+                        pending['cancelled']=True; sumup.set_pending(c,pending); raise Problem('Zahlungsstatus unklar – bitte Service kontaktieren')
+                    self.respond(200,{'state':'pending'}); return
+                elif p=='/api/pay-status':
+                    self.respond(200,payment_result(c,str(d['token']),True)); return
+                elif p=='/api/pay-cancel':
+                    pending=sumup.pending(c); token=str(d['token'])
+                    if pending and pending['token']==token:
+                        pending['cancelled']=True; sumup.set_pending(c,pending)
+                        try:
+                            m=sumup.config(c); sumup.call(m,'POST',sumup.reader(m)+'/terminate',{})
+                        except Exception: pass
+                        self.respond(200,payment_result(c,token,False)); return
+                    orders.pop(token,None)
+                elif p=='/api/cancel': orders.pop(str(d['token']),None)
                 elif p=='/api/pay-test':
                     if not settings(c)['test_enabled']: raise Problem('Testbetrieb deaktiviert')
                     token=str(d['token']); o=orders.pop(token,None)
-                    if not o: raise Problem('Vorgang abgelaufen oder bereits verarbeitet')
+                    if not o or not o['test'] or sumup.pending(c): raise Problem('Vorgang abgelaufen oder bereits verarbeitet')
                     i=o['id']; s=rows[i]
-                    if not s['enabled'] or not s['full'] or s['cents']!=o['cents'] or s['product']!=o['product']: raise Problem('Fach geändert – bitte neu wählen')
+                    if i==tech_id or not s['enabled'] or not s['full'] or s['cents']!=o['cents'] or s['product']!=o['product']: raise Problem('Fach geändert – bitte neu wählen')
                     check_age(c,s); ready(i)
-                    c.execute('INSERT INTO sales(token,slot,cents,name,status,cost,test) VALUES(?,?,?,?,?,?,1)',(token,i,s['cents'],s['name'],'Vorbereitung',s['cost'])); c.commit()
+                    c.execute('INSERT INTO sales(token,slot,cents,name,status,cost,test,category) VALUES(?,?,?,?,?,?,1,?)',(token,i,s['cents'],s['name'],'Vorbereitung',s['cost'],s['category'])); c.commit()
                     try: start_open(c,i,token)
                     except Exception as e:
                         c.execute('UPDATE sales SET status=? WHERE token=?',('Entriegelung fehlgeschlagen – Bestand prüfen',token)); c.commit(); raise Problem('Entriegelung fehlgeschlagen: '+str(e))
-                    self.respond(200,{'ok':True,'id':i,'mode':MODE}); return
+                    self.respond(200,{'ok':True,'id':i,'mode':MODE,'duration':max(15,pulse(i)+5)}); return
                 elif p=='/api/edit':
                     i=integer(d['id'],1,12)
+                    if i==tech_id: raise Problem('Technikfach ist kein Verkaufsfach')
                     if i in jobs: raise Problem('Fach wird gerade geöffnet')
                     pid=product_save(c,d['edit_product'],user) if d.get('edit_product') is not None else d.get('product')
                     if pid is not None and not c.execute('SELECT 1 FROM products WHERE id=?',(integer(pid,1,2**31-1),)).fetchone(): raise Problem('Produkt unbekannt')
@@ -337,12 +419,12 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute('DELETE FROM products WHERE id=?',(pid,)); orders.clear()
                 elif p=='/api/refill':
                     ids=set(integer(i,1,12) for i in d['ids'])
-                    if any(i in jobs or rows[i]['product'] is None for i in ids): raise Problem('Fach in Bearbeitung oder ohne Produkt')
+                    if any(i==tech_id or i in jobs or rows[i]['product'] is None for i in ids): raise Problem('Fach in Bearbeitung oder ohne Produkt')
                     for i in ids: c.execute('UPDATE slots SET full=1 WHERE id=?',(i,)); log(c,i,'Nachgefüllt')
                     orders.clear()
                 elif p=='/api/open':
                     i=integer(d['id'],1,12)
-                    if not rows[i]['enabled']: raise Problem('Relais deaktiviert')
+                    if i==tech_id or not rows[i]['enabled']: raise Problem('Kein aktives Verkaufsfach')
                     start_open(c,i)
                 elif p=='/api/settings':
                     if jobs: raise Problem('Zuerst laufende Entriegelung abwarten')
@@ -356,8 +438,11 @@ class Handler(BaseHTTPRequestHandler):
                             pins.add(pin)
                         c.execute('UPDATE slots SET relay=?,sensor=?,enabled=? WHERE id=?',(relay,sensor,int(enabled),i))
                     if len(seen)!=12: raise Problem('Alle 12 Fächer erforderlich')
-                    tech=settings(c)['tech']
-                    if pins.intersection((tech['relay'],tech['sensor'])): raise Problem('GPIO für Technikfach reserviert')
+                    new_tech=integer(d.get('tech_slot',tech_id),0,12); new_pulse=integer(d.get('pulse',cfg['pulse']),1,30)
+                    if new_tech and new_tech!=tech_id:
+                        if rows[new_tech]['full']: raise Problem('Technikfach zuerst leeren und als leer markieren')
+                        c.execute('UPDATE slots SET full=0,product=NULL,price=NULL WHERE id=?',(new_tech,))
+                    extras.put(c,'tech_slot',new_tech); extras.put(c,'pulse',new_pulse)
                     for k,v in dict(monitor=monitor,active_low=active_low,closed_low=closed_low).items(): c.execute('UPDATE settings SET value=? WHERE key=?',(json.dumps(v),k))
                     c.commit(); orders.clear(); configure(); log(c,0,'Hardwareeinstellungen geändert')
                 else: self.respond(404,{'error':'Nicht gefunden'}); return
@@ -370,14 +455,11 @@ if __name__=='__main__':
     accounts.initialize(DB,BASE/'.admin-password')
     with db() as c:
         extras.migrate(c)
-        tech=settings(c)['tech']; used={x[k] for x in slots(c) for k in ('relay','sensor')}
-        if not tech['enabled'] and used.intersection((tech['relay'],tech['sensor'])):
-            free=sorted(set(range(2,28))-used)
-            if len(free)>=2:
-                tech.update(relay=free[0],sensor=free[1]); extras.put(c,'tech',tech)
+        pending=sumup.pending(c)
+        if pending: pending['cancelled']=True; sumup.set_pending(c,pending)
     configure()
     threading.Thread(target=extras.scheduler,args=(db,STOP),daemon=True).start()
-    print(f'WeinXpress {MODE} – NUR TESTZAHLUNGEN\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin',flush=True)
+    print(f'WeinXpress V2.5.1 {MODE}\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin',flush=True)
     server=ThreadingHTTPServer((a.host,a.port),Handler)
     kiosk_server=ThreadingHTTPServer(('127.0.0.1',a.port+1),Handler); kiosk_server.kiosk=True
     threading.Thread(target=kiosk_server.serve_forever,daemon=True).start()
