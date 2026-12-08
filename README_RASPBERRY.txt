@@ -52,3 +52,6 @@ V2.5.3
 
 V2.5.4
 - Abschlussanzeige ohne technischen Relaishinweis, mit „Vielen Dank für Ihren Einkauf!“. Interne Rücksprungzeit unverändert.
+
+V2.5.5
+- Werbevideo: native Dauerschleife ausdrücklich aktivieren, zusätzlicher Neustart bei ended-Ereignis und Statusabfrage. Keine Änderung der Standby-Zeit oder des Abbruchs durch Kundenbedienung.
