@@ -1,5 +1,7 @@
 """Local accounts and expiring sessions for WeinXpress."""
 import hashlib
+import json
+import extras
 import hmac
 import re
 import secrets
@@ -41,7 +43,7 @@ def initialize(path,legacy_path):
         if not c.execute("SELECT 1 FROM accounts WHERE name='admin'").fetchone():
             if not legacy_path.exists():
                 raise RuntimeError('Kein Admin-Passwort vorhanden. Einmalig python3 accounts.py aufrufen.')
-            c.execute('INSERT INTO accounts VALUES (?,?,?)',('admin',password_hash(legacy_path.read_text().strip(),legacy=True),'admin'))
+            c.execute('INSERT INTO accounts(name,hash,role) VALUES (?,?,?)',('admin',password_hash(legacy_path.read_text().strip(),legacy=True),'admin'))
     # Only remove the legacy plaintext after the transaction is committed.
     if legacy_path.exists(): legacy_path.unlink()
 
@@ -66,7 +68,7 @@ def current(c,headers):
     if row is None or row['hash']!=version:
         with LOCK: SESSIONS.pop(token,None)
         return None
-    return {'name':row['name'],'role':row['role']}
+    return {'name':row['name'],'role':row['role'],'rights':sorted(extras.RIGHTS) if row['role']=='admin' else extras.rights(c,name)}
 
 def login(c,d,ip,headers):
     name=username(d.get('name','')); pw=d.get('password','')
@@ -98,7 +100,7 @@ def logout(headers):
     with LOCK: SESSIONS.pop(cookie_token(headers),None)
 
 def list_users(c):
-    return [dict(r) for r in c.execute('SELECT name,role FROM accounts ORDER BY name')]
+    return [dict(r,rights=sorted(extras.RIGHTS) if r['role']=='admin' else extras.rights(c,r['name'])) for r in c.execute('SELECT name,role FROM accounts ORDER BY name')]
 
 def save_user(c,d):
     name=username(d['name']); role=d.get('role')
@@ -108,7 +110,10 @@ def save_user(c,d):
     if row:
         if pw: c.execute('UPDATE accounts SET role=?,hash=? WHERE name=?',(role,password_hash(pw),name))
         else: c.execute('UPDATE accounts SET role=? WHERE name=?',(role,name))
-    else: c.execute('INSERT INTO accounts VALUES (?,?,?)',(name,password_hash(pw),role))
+    else: c.execute('INSERT INTO accounts(name,hash,role) VALUES (?,?,?)',(name,password_hash(pw),role))
+    rights=d.get('rights',extras.DEFAULT)
+    if not isinstance(rights,list) or any(not isinstance(x,str) or x not in extras.RIGHTS for x in rights): raise AccountError('Ungültige Berechtigungen')
+    c.execute('UPDATE accounts SET permissions=? WHERE name=?',(json.dumps(sorted(set(rights))),name))
 
 def delete_user(c,name,actor):
     name=username(name)

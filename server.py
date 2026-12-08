@@ -2,6 +2,7 @@
 import argparse, json, os, secrets, signal, sqlite3, threading, time
 import accounts
 import advertising
+import extras
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,12 +23,12 @@ def init():
     with db() as c:
         c.executescript('''CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY,name TEXT NOT NULL,category TEXT NOT NULL,cents INTEGER NOT NULL,age INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS slots(id INTEGER PRIMARY KEY,product INTEGER REFERENCES products(id),full INTEGER NOT NULL,price INTEGER,relay INTEGER NOT NULL,enabled INTEGER NOT NULL,sensor INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sales(token TEXT PRIMARY KEY,slot INTEGER,cents INTEGER,name TEXT,status TEXT,created TEXT DEFAULT CURRENT_TIMESTAMP); CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,slot INTEGER,message TEXT,created TEXT DEFAULT CURRENT_TIMESTAMP);''')
         if not c.execute('SELECT 1 FROM slots LIMIT 1').fetchone():
-            c.executemany('INSERT INTO products VALUES(?,?,?,?,?)',[(1,'Riesling trocken','Weißwein',790,16),(2,'Grauburgunder','Weißwein',890,16),(3,'Spätburgunder','Rotwein',990,16)])
+            c.executemany('INSERT INTO products(id,name,category,cents,age) VALUES(?,?,?,?,?)',[(1,'Riesling trocken','Weißwein',790,16),(2,'Grauburgunder','Weißwein',890,16),(3,'Spätburgunder','Rotwein',990,16)])
             c.executemany('INSERT INTO slots VALUES(?,?,?,?,?,?,?)',[(i,(i-1)%3+1,int(i!=2),None,PINS[i-1],int(i<=2),SENSORS[i-1]) for i in range(1,13)])
-        for k,v in {'monitor':False,'active_low':True,'closed_low':True,'pulse':10,'age_enabled':False}.items(): c.execute('INSERT OR IGNORE INTO settings VALUES(?,?)',(k,json.dumps(v)))
+        for k,v in {'monitor':False,'active_low':True,'closed_low':True,'pulse':10,'age_enabled':False,'test_enabled':True,'tech':{'enabled':False,'relay':2,'sensor':3,'monitor':False,'pulse':10}}.items(): c.execute('INSERT OR IGNORE INTO settings VALUES(?,?)',(k,json.dumps(v)))
         c.execute("UPDATE sales SET status='Unterbrochen – Bestand prüfen' WHERE status IN ('Entriegelung läuft','Vorbereitung')")
 def settings(c): return {r['key']:json.loads(r['value']) for r in c.execute('SELECT * FROM settings')}
-def slots(c): return [dict(r) for r in c.execute('SELECT s.*,p.name,p.category,p.age,p.cents AS product_cents,COALESCE(s.price,p.cents) AS cents FROM slots s LEFT JOIN products p ON s.product=p.id ORDER BY s.id')]
+def slots(c): return [dict(r) for r in c.execute('SELECT s.*,p.name,p.category,p.age,p.cost,p.cents AS product_cents,COALESCE(s.price,p.cents) AS cents FROM slots s LEFT JOIN products p ON s.product=p.id ORDER BY s.id')]
 def log(c,i,msg): c.execute('INSERT INTO events(slot,message) VALUES(?,?)',(i,msg))
 def close_hardware():
     for device in outputs.values():
@@ -41,20 +42,22 @@ def configure():
     global active_settings,hardware_error
     close_hardware(); hardware_error=''
     with db() as c: active_settings=settings(c); rows=slots(c)
+    tech=active_settings['tech']; rows.append(dict(tech,id=0))
     if MODE=='simulate': return
     try:
         from gpiozero import OutputDevice, DigitalInputDevice
         for s in rows:
             if s['enabled']:
                 outputs[s['id']]=OutputDevice(s['relay'],active_high=not active_settings['active_low'],initial_value=False)
-        if active_settings['monitor']:
-            for s in rows:
-                if s['enabled']:
-                    inputs[s['id']]=DigitalInputDevice(s['sensor'],pull_up=active_settings['closed_low'])
+        for s in rows:
+            if s['enabled'] and monitored(s['id']):
+                inputs[s['id']]=DigitalInputDevice(s['sensor'],pull_up=active_settings['closed_low'])
     except Exception as e:
         hardware_error=str(e); close_hardware(); print('GPIO FEHLER:',e,flush=True)
+def monitored(i): return active_settings['tech']['monitor'] if i==0 else active_settings['monitor']
+def pulse(i): return active_settings['tech']['pulse'] if i==0 else 10
 def closed(i):
-    if not active_settings['monitor']: return None
+    if not monitored(i): return None
     if MODE=='simulate': return True
     if i not in inputs: raise Problem('Türsensor nicht verfügbar')
     # With pull-up, contact closed to GND makes is_active True; pull-down contact to 3.3V also True.
@@ -63,23 +66,23 @@ def ready(i):
     if hardware_error: raise Problem('GPIO-Fehler: '+hardware_error)
     if jobs: raise Problem('Ein Fach ist gerade in Bearbeitung')
     if MODE=='gpio' and i not in outputs: raise Problem('Relais für dieses Fach noch nicht aktiviert')
-    if active_settings['monitor'] and not closed(i): raise Problem('Tür ist nicht geschlossen')
+    if monitored(i) and not closed(i): raise Problem('Tür ist nicht geschlossen')
 def worker(i,token,start):
     result='Testverkauf abgeschlossen' if token else 'Serviceöffnung beendet'
     observed_open=False; observed_close=False; device=outputs.get(i)
     try:
-        while not STOP.is_set() and time.monotonic()-start<15:
+        while not STOP.is_set() and time.monotonic()-start<max(15,pulse(i)+5):
             elapsed=time.monotonic()-start
-            if device and elapsed>=10: device.off()
-            if active_settings['monitor']:
+            if device and elapsed>=pulse(i): device.off()
+            if monitored(i):
                 state=closed(i) if MODE=='gpio' else not (1<elapsed<3)
                 if not state: observed_open=True; observed_close=False
                 elif observed_open: observed_close=True
-            if elapsed>=10 and (not active_settings['monitor'] or observed_close): break
+            if elapsed>=pulse(i) and (not monitored(i) or observed_close): break
             STOP.wait(.05)
         if STOP.is_set(): result='Unterbrochen – Bestand prüfen'
-        elif active_settings['monitor'] and not observed_open: result='Keine Türöffnung erkannt – Bestand prüfen'
-        elif active_settings['monitor'] and not observed_close: result='Tür nicht wieder geschlossen – Bestand prüfen'
+        elif monitored(i) and not observed_open: result='Keine Türöffnung erkannt – Bestand prüfen'
+        elif monitored(i) and not observed_close: result='Tür nicht wieder geschlossen – Bestand prüfen'
     except Exception as e: result='GPIO/Sensorfehler – Bestand prüfen: '+str(e)
     finally:
         if device:
@@ -97,7 +100,7 @@ def start_open(c,i,token=None):
         if token:
             c.execute('UPDATE slots SET full=0 WHERE id=?',(i,))
             c.execute("UPDATE sales SET status='Entriegelung läuft' WHERE token=?",(token,))
-        log(c,i,'Relais EIN (10 s)' if device else 'SIMULATION: Entriegelung')
+        log(c,i,f'Relais EIN ({pulse(i)} s)' if device else 'SIMULATION: Entriegelung')
         c.commit()
         jobs[i]=threading.Thread(target=worker,args=(i,token,start),daemon=True); jobs[i].start()
     except Exception:
@@ -118,19 +121,26 @@ def check_age(c,slot):
     if age_enabled(c) and slot.get('age') != 0:
         raise Problem('Altersprüfung noch nicht verfügbar – bitte anderes Fach wählen')
 
-def product_save(c,d):
+def require(user,key):
+    if not extras.can(user,key): raise Problem('Keine Berechtigung: '+key)
+def product_save(c,d,user):
     name=str(d['name']).strip(); category=str(d['category']).strip(); cents=integer(d['cents'],1,100000)
     if not name or len(name)>100 or len(category)>60: raise Problem('Ungültiges Produkt')
     i=None if d.get('id') is None else integer(d['id'],1,2**31-1)
-    old=c.execute('SELECT age FROM products WHERE id=?',(i,)).fetchone() if i is not None else None
+    old=c.execute('SELECT * FROM products WHERE id=?',(i,)).fetchone() if i is not None else None
     if i is not None and old is None: raise Problem('Produkt nicht gefunden')
+    require(user,'create' if i is None else 'edit')
+    if i is None or cents!=old['cents']: require(user,'price')
+    cost=old['cost'] if old is not None else None
+    if 'cost' in d:
+        require(user,'cost'); cost=None if d['cost'] is None else integer(d['cost'],0,10000000)
     if age_enabled(c) and 'age' in d:
         age=integer(d['age'],0,18)
         if age not in (0,16,18): raise Problem('Ungültiges Mindestalter')
     else:
         age=old['age'] if old is not None else 18
-    if i is None: return c.execute('INSERT INTO products(name,category,cents,age) VALUES(?,?,?,?)',(name,category,cents,age)).lastrowid
-    c.execute('UPDATE products SET name=?,category=?,cents=?,age=? WHERE id=?',(name,category,cents,age,i))
+    if i is None: return c.execute('INSERT INTO products(name,category,cents,age,cost) VALUES(?,?,?,?,?)',(name,category,cents,age,cost)).lastrowid
+    c.execute('UPDATE products SET name=?,category=?,cents=?,age=?,cost=? WHERE id=?',(name,category,cents,age,cost,i))
     return i
 
 class Handler(BaseHTTPRequestHandler):
@@ -139,7 +149,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status); self.send_header('Content-Type',ctype); self.send_header('Content-Length',str(len(b))); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('X-Frame-Options','DENY')
         for k,v in (headers or {}).items(): self.send_header(k,v)
         self.end_headers(); self.wfile.write(b)
-    def local(self): return self.client_address[0] in ('127.0.0.1','::1')
+    def local(self): return getattr(self.server,'kiosk',False) and self.client_address[0] in ('127.0.0.1','::1')
     def do_HEAD(self):
         if self.path.split('?')[0]=='/advertising/video' and self.ad_access():
             advertising.serve(self)
@@ -149,9 +159,13 @@ class Handler(BaseHTTPRequestHandler):
         if self.local(): return True
         with LOCK,db() as c:
             user=accounts.current(c,self.headers)
-            return bool(user and user['role']=='admin')
+            return bool(user and extras.can(user,'ads'))
     def do_GET(self):
         p=self.path.split('?')[0]
+        if p=='/api/mode':
+            with LOCK,db() as c: self.respond(200,{'test_enabled':settings(c)['test_enabled']}); return
+        if p=='/display' and not self.local():
+            self.respond(303,{'ok':False},headers={'Location':f'http://localhost:{self.server.server_port+1}/display'}); return
         if p in ('/advertising/video','/api/advertising/status'):
             if not self.ad_access(): self.respond(403,{'error':'Keine Berechtigung'}); return
             if p=='/advertising/video': advertising.serve(self); return
@@ -178,11 +192,16 @@ class Handler(BaseHTTPRequestHandler):
                 user=accounts.current(c,self.headers)
                 if not user: self.respond(401,{'error':'Anmeldung erforderlich'}); return
                 admin=user['role']=='admin'
+                cfg=settings(c); m=extras.mail_settings(c); m.pop('password',None)
+                cfg.pop('mail',None); cfg.pop('mail_last',None)
                 age_on=age_enabled(c)
                 products=[dict(r) for r in c.execute('SELECT * FROM products ORDER BY name')]
                 if not age_on:
                     for item in rows+products: item.pop('age',None)
-                self.respond(200,dict(age_enabled=age_on,advertising=advertising.status() if admin else {},user=user,users=accounts.list_users(c) if admin else [],slots=rows,products=products,settings=settings(c) if admin else {},sales=[dict(r) for r in c.execute('SELECT * FROM sales ORDER BY rowid DESC LIMIT 200')] if admin else [],events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')] if admin else [],mode=MODE,error=hardware_error,busy=bool(jobs))); return
+                if not extras.can(user,'cost'):
+                    for item in rows+products: item.pop('cost',None)
+                sale_rows=[dict(r) for r in c.execute('SELECT * FROM sales ORDER BY rowid DESC LIMIT 200')] if admin else []
+                self.respond(200,dict(test_enabled=cfg['test_enabled'],age_enabled=age_on,advertising=advertising.status() if extras.can(user,'ads') else {},user=user,permission_groups=extras.GROUPS,users=accounts.list_users(c) if admin else [],slots=rows if extras.can(user,'slots') else [],products=products if extras.can(user,'products') or extras.can(user,'assign') else [],settings=cfg if admin else {},tech_enabled=cfg['tech']['enabled'],mail=m if admin else {'recipient':m['recipient']} if extras.can(user,'email') else {},sales=sale_rows,events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')] if extras.can(user,'logs') else [],mode=MODE,error=hardware_error,busy=bool(jobs))); return
         self.respond(404,{'error':'Nicht gefunden'})
     def do_POST(self):
         p=self.path
@@ -194,6 +213,27 @@ class Handler(BaseHTTPRequestHandler):
             limit=200000 if p=='/api/advertising/chunk' else 32768
             if not 0<n<=limit: raise Problem('Ungültige Anfrage')
             d=json.loads(self.rfile.read(n)); now=time.monotonic()
+            if p in ('/api/report','/api/export','/api/report-mail','/api/mail-test'):
+                with LOCK,db() as c:
+                    user=accounts.current(c,self.headers)
+                    if not user: self.respond(401,{'error':'Anmeldung erforderlich'}); return
+                    if p=='/api/mail-test':
+                        if user['role']!='admin': raise Problem('Keine Berechtigung')
+                        m=extras.mail_settings(c); attachment=None
+                    else:
+                        require(user,'stats')
+                        if p=='/api/export': require(user,'export')
+                        if p=='/api/report-mail': require(user,'email')
+                        cost=extras.can(user,'cost'); r=extras.report(c,d,cost)
+                        if p=='/api/report': self.respond(200,r); return
+                        attachment=extras.export(r,d['format'],cost)
+                        if p=='/api/export':
+                            name,ctype,data=attachment; self.respond(200,data,ctype,{'Content-Disposition':'attachment; filename="'+name+'"'}); return
+                        m=extras.mail_settings(c)
+                try: extras.send(m,d.get('recipient') or m['recipient'],attachment)
+                except Exception: raise Problem('E-Mail-Versand fehlgeschlagen – SMTP-Einstellungen prüfen')
+                with LOCK,db() as c: log(c,0,'E-Mail versendet durch '+user['name'])
+                self.respond(200,{'ok':True}); return
             with LOCK,db() as c:
                 if p=='/api/login':
                     token=accounts.login(c,d,self.client_address[0],self.headers)
@@ -204,8 +244,30 @@ class Handler(BaseHTTPRequestHandler):
                     if p=='/api/logout':
                         accounts.logout(self.headers)
                         self.respond(200,{'ok':True},headers={'Set-Cookie':f'{accounts.COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'}); return
-                    if user['role']!='admin' and p not in ('/api/edit','/api/product','/api/refill','/api/open','/api/password'):
-                        self.respond(403,{'error':'Keine Berechtigung'}); return
+                    if user['role']!='admin':
+                        needed={'/api/edit':'assign','/api/refill':'refill','/api/open':'open','/api/product-delete':'delete','/api/test-mode':'test','/api/tech-open':'tech'}
+                        if p in needed: require(user,needed[p])
+                        elif p.startswith('/api/advertising/'): require(user,'ads')
+                        elif p not in ('/api/product','/api/password'): self.respond(403,{'error':'Keine Berechtigung'}); return
+                    if p=='/api/test-mode':
+                        enabled=boolean(d['enabled'])
+                        for t in list(orders):
+                            if orders[t]['expiry']<now: orders.pop(t)
+                        if jobs or orders: raise Problem('Zuerst laufenden Kaufvorgang beenden')
+                        extras.put(c,'test_enabled',enabled); log(c,0,'Testbetrieb '+('aktiviert' if enabled else 'deaktiviert')+' durch '+user['name']); c.commit()
+                        self.respond(200,{'ok':True}); return
+                    if p=='/api/mail-settings':
+                        extras.put(c,'mail',extras.validate_mail(d,extras.mail_settings(c))); c.commit(); self.respond(200,{'ok':True}); return
+                    if p=='/api/tech-settings':
+                        if jobs: raise Problem('Zuerst laufende Entriegelung abwarten')
+                        tech={'enabled':boolean(d['enabled']),'relay':integer(d['relay'],2,27),'sensor':integer(d['sensor'],2,27),'monitor':boolean(d['monitor']),'pulse':integer(d['pulse'],1,30)}
+                        pins={x[k] for x in slots(c) for k in ('relay','sensor')}
+                        if tech['relay']==tech['sensor'] or pins.intersection((tech['relay'],tech['sensor'])): raise Problem('GPIO doppelt belegt')
+                        extras.put(c,'tech',tech); c.commit(); orders.clear(); configure(); log(c,0,'Technikfach konfiguriert durch '+user['name']); c.commit()
+                        self.respond(200,{'ok':True,'error':hardware_error or None}); return
+                    if p=='/api/tech-open':
+                        if not settings(c)['tech']['enabled']: raise Problem('Technikfach deaktiviert')
+                        ready(0); log(c,0,'Technikfach entriegelt durch '+user['name']); start_open(c,0); self.respond(200,{'ok':True}); return
                     if p.startswith('/api/advertising/'):
                         action=p.rsplit('/',1)[-1]; owner=accounts.cookie_token(self.headers)
                         if action=='begin': result=advertising.begin(d,owner)
@@ -238,18 +300,21 @@ class Handler(BaseHTTPRequestHandler):
                     if orders[t]['expiry']<now: orders.pop(t)
                 rows={s['id']:s for s in slots(c)}
                 if p=='/api/select':
-                    i=integer(d['id'],1,12); s=rows[i]
+                    i=integer(d['id'],0,99); s=rows.get(i)
+                    if not s or not s['enabled']: self.respond(200,{'state':'missing'}); return
+                    if not settings(c)['test_enabled']: raise Problem('Verkaufsbetrieb noch nicht freigegeben')
                     if not s['full'] or s['product'] is None: self.respond(200,{'state':'empty'}); return
                     check_age(c,s); ready(i); token=secrets.token_urlsafe(24); orders[token]=dict(id=i,cents=s['cents'],product=s['product'],expiry=now+120)
                     self.respond(200,dict(state='pay',token=token,id=i,cents=s['cents'])); return
                 if p=='/api/cancel': orders.pop(str(d['token']),None)
                 elif p=='/api/pay-test':
+                    if not settings(c)['test_enabled']: raise Problem('Testbetrieb deaktiviert')
                     token=str(d['token']); o=orders.pop(token,None)
                     if not o: raise Problem('Vorgang abgelaufen oder bereits verarbeitet')
                     i=o['id']; s=rows[i]
-                    if not s['full'] or s['cents']!=o['cents'] or s['product']!=o['product']: raise Problem('Fach geändert – bitte neu wählen')
+                    if not s['enabled'] or not s['full'] or s['cents']!=o['cents'] or s['product']!=o['product']: raise Problem('Fach geändert – bitte neu wählen')
                     check_age(c,s); ready(i)
-                    c.execute('INSERT INTO sales(token,slot,cents,name,status) VALUES(?,?,?,?,?)',(token,i,s['cents'],s['name'],'Vorbereitung')); c.commit()
+                    c.execute('INSERT INTO sales(token,slot,cents,name,status,cost,test) VALUES(?,?,?,?,?,?,1)',(token,i,s['cents'],s['name'],'Vorbereitung',s['cost'])); c.commit()
                     try: start_open(c,i,token)
                     except Exception as e:
                         c.execute('UPDATE sales SET status=? WHERE token=?',('Entriegelung fehlgeschlagen – Bestand prüfen',token)); c.commit(); raise Problem('Entriegelung fehlgeschlagen: '+str(e))
@@ -257,19 +322,28 @@ class Handler(BaseHTTPRequestHandler):
                 elif p=='/api/edit':
                     i=integer(d['id'],1,12)
                     if i in jobs: raise Problem('Fach wird gerade geöffnet')
-                    pid=product_save(c,d['edit_product']) if d.get('edit_product') is not None else d.get('product')
+                    pid=product_save(c,d['edit_product'],user) if d.get('edit_product') is not None else d.get('product')
                     if pid is not None and not c.execute('SELECT 1 FROM products WHERE id=?',(integer(pid,1,2**31-1),)).fetchone(): raise Problem('Produkt unbekannt')
                     full=boolean(d['full']); price=d.get('price')
                     if price is not None: integer(price,1,100000)
+                    if price!=rows[i]['price']: require(user,'price')
+                    if full!=bool(rows[i]['full']): require(user,'refill')
                     if full and pid is None: raise Problem('Bitte Produkt zuweisen')
                     c.execute('UPDATE slots SET product=?,full=?,price=? WHERE id=?',(pid,int(full),price,i)); log(c,i,'Fach bearbeitet / Bestand '+('befüllt' if full else 'leer')); orders.clear()
-                elif p=='/api/product': product_save(c,d); orders.clear()
+                elif p=='/api/product': product_save(c,d,user); orders.clear()
+                elif p=='/api/product-delete':
+                    pid=integer(d['id'],1,2**31-1)
+                    if c.execute('SELECT 1 FROM slots WHERE product=?',(pid,)).fetchone(): raise Problem('Produkt ist noch einem Fach zugeordnet')
+                    c.execute('DELETE FROM products WHERE id=?',(pid,)); orders.clear()
                 elif p=='/api/refill':
                     ids=set(integer(i,1,12) for i in d['ids'])
                     if any(i in jobs or rows[i]['product'] is None for i in ids): raise Problem('Fach in Bearbeitung oder ohne Produkt')
                     for i in ids: c.execute('UPDATE slots SET full=1 WHERE id=?',(i,)); log(c,i,'Nachgefüllt')
                     orders.clear()
-                elif p=='/api/open': start_open(c,integer(d['id'],1,12))
+                elif p=='/api/open':
+                    i=integer(d['id'],1,12)
+                    if not rows[i]['enabled']: raise Problem('Relais deaktiviert')
+                    start_open(c,i)
                 elif p=='/api/settings':
                     if jobs: raise Problem('Zuerst laufende Entriegelung abwarten')
                     config=d['slots']; seen=set(); pins=set(); monitor=boolean(d['monitor']); active_low=boolean(d['active_low']); closed_low=boolean(d['closed_low'])
@@ -282,6 +356,8 @@ class Handler(BaseHTTPRequestHandler):
                             pins.add(pin)
                         c.execute('UPDATE slots SET relay=?,sensor=?,enabled=? WHERE id=?',(relay,sensor,int(enabled),i))
                     if len(seen)!=12: raise Problem('Alle 12 Fächer erforderlich')
+                    tech=settings(c)['tech']
+                    if pins.intersection((tech['relay'],tech['sensor'])): raise Problem('GPIO für Technikfach reserviert')
                     for k,v in dict(monitor=monitor,active_low=active_low,closed_low=closed_low).items(): c.execute('UPDATE settings SET value=? WHERE key=?',(json.dumps(v),k))
                     c.commit(); orders.clear(); configure(); log(c,0,'Hardwareeinstellungen geändert')
                 else: self.respond(404,{'error':'Nicht gefunden'}); return
@@ -291,13 +367,24 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=='__main__':
     os.umask(0o077)
     parser=argparse.ArgumentParser(); group=parser.add_mutually_exclusive_group(required=True); group.add_argument('--gpio',action='store_true'); group.add_argument('--simulate',action='store_true'); parser.add_argument('--port',type=int,default=8080); parser.add_argument('--host',default='0.0.0.0',help='Verwaltung im lokalen Netzwerk; 127.0.0.1 nur lokal'); a=parser.parse_args(); MODE='gpio' if a.gpio else 'simulate'; init()
-    accounts.initialize(DB,BASE/'.admin-password'); configure()
+    accounts.initialize(DB,BASE/'.admin-password')
+    with db() as c:
+        extras.migrate(c)
+        tech=settings(c)['tech']; used={x[k] for x in slots(c) for k in ('relay','sensor')}
+        if not tech['enabled'] and used.intersection((tech['relay'],tech['sensor'])):
+            free=sorted(set(range(2,28))-used)
+            if len(free)>=2:
+                tech.update(relay=free[0],sensor=free[1]); extras.put(c,'tech',tech)
+    configure()
+    threading.Thread(target=extras.scheduler,args=(db,STOP),daemon=True).start()
     print(f'WeinXpress {MODE} – NUR TESTZAHLUNGEN\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin',flush=True)
     server=ThreadingHTTPServer((a.host,a.port),Handler)
+    kiosk_server=ThreadingHTTPServer(('127.0.0.1',a.port+1),Handler); kiosk_server.kiosk=True
+    threading.Thread(target=kiosk_server.serve_forever,daemon=True).start()
     def halt(*_): STOP.set(); threading.Thread(target=server.shutdown,daemon=True).start()
     signal.signal(signal.SIGTERM,halt); signal.signal(signal.SIGINT,halt)
     try: server.serve_forever()
     finally:
         STOP.set()
         for t in list(jobs.values()): t.join(timeout=2)
-        close_hardware(); server.server_close()
+        close_hardware(); kiosk_server.shutdown(); kiosk_server.server_close(); server.server_close()
