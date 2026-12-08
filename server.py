@@ -522,7 +522,7 @@ if __name__=='__main__':
     configure()
     threading.Thread(target=light_loop,daemon=True).start()
     threading.Thread(target=extras.scheduler,args=(db,STOP),daemon=True).start()
-    print(f'WeinXpress V2.5.3 {MODE}\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin',flush=True)
+    print(f'WeinXpress V2.5.4 {MODE}\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin',flush=True)
     server=ThreadingHTTPServer((a.host,a.port),Handler)
     kiosk_server=ThreadingHTTPServer(('127.0.0.1',a.port+1),Handler); kiosk_server.kiosk=True
     threading.Thread(target=kiosk_server.serve_forever,daemon=True).start()

@@ -49,3 +49,6 @@ V2.5.2
 
 V2.5.3
 - Ursprüngliche Abschlussanzeige wiederhergestellt: Bitte Tür wieder schließen, ohne sichtbaren Countdown. Automatische Rückkehr zur Fachauswahl bleibt an die interne Öffnungs-/Überwachungszeit gekoppelt. Keine Änderung der GPIO- oder Zahlungslogik.
+
+V2.5.4
+- Abschlussanzeige ohne technischen Relaishinweis, mit „Vielen Dank für Ihren Einkauf!“. Interne Rücksprungzeit unverändert.
