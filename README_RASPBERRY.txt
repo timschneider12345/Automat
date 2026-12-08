@@ -55,3 +55,9 @@ V2.5.4
 
 V2.5.5
 - Werbevideo: native Dauerschleife ausdrücklich aktivieren, zusätzlicher Neustart bei ended-Ereignis und Statusabfrage. Keine Änderung der Standby-Zeit oder des Abbruchs durch Kundenbedienung.
+
+V2.5.6
+- Statistik: Gebühren und Ertrag nach Gebühren aus der Oberfläche entfernt; Handelsspanne sichtbar bei Kostenberechtigung.
+- Dashboard: Tages- und Monatsgewinn (Rohertrag = Verkauf minus historischer Einkaufspreis), nur mit Statistik- und Kostenberechtigung. Fehlende Einkaufspreise ergeben keinen scheinbaren Nullgewinn. Test- und Echtverkäufe bleiben getrennt.
+- PDF-Abrechnung: Datum, Produktname, Verkaufspreis, chronologisch, je Verkauf eine Zeile, Gesamtumsatz und Anzahl. Nur abgeschlossene bzw. bestätigte bezahlte Verkäufe, Testberichte gekennzeichnet. Wiederholte Tabellenköpfe und Seitenzahlen. Manueller und automatischer PDF-Versand nutzt neues Layout.
+- CSV/Excel sowie Datenbankstruktur unverändert.

@@ -279,12 +279,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not extras.can(user,'cost'):
                     for item in rows+products: item.pop('cost',None)
                 tech_id=cfg['tech_slot']; sales_slots=[x for x in rows if x['id']!=tech_id]
-                today=extras.dt.datetime.now(extras.TZ).date(); period={'from':str(today.replace(day=1)),'to':str(today),'test':cfg['test_enabled']}
-                dashboard=extras.report(c,period,False) if extras.can(user,'stats') else {}; dashboard.pop('rows',None)
-                if extras.can(user,'stats'):
-                    week=extras.report(c,{'from':str(today-extras.dt.timedelta(days=6)),'to':str(today),'test':cfg['test_enabled']},False)
-                    dashboard['week']={str(today-extras.dt.timedelta(days=i)):week['daily'].get(str(today-extras.dt.timedelta(days=i)),0) for i in range(6,-1,-1)}
-                    dashboard['today_count']=sum(1 for x in week['rows'] if x['created'][:10]==str(today) and (x['paid'] or x['status'] in ('Testverkauf abgeschlossen','Verkauf abgeschlossen')))
+                today=extras.dt.datetime.now(extras.TZ).date()
+                dashboard=extras.dashboard_report(c,today,cfg['test_enabled'],extras.can(user,'cost')) if extras.can(user,'stats') else {}
                 sale_rows=[dict(r) for r in c.execute('SELECT * FROM sales ORDER BY rowid DESC LIMIT 200')] if admin else []
                 self.respond(200,dict(test_enabled=cfg['test_enabled'],age_enabled=age_on,advertising=advertising.status() if extras.can(user,'ads') else {},user=user,permission_groups=extras.GROUPS,users=accounts.list_users(c) if admin else [],slots=rows if admin else sales_slots if extras.can(user,'slots') else [],products=products if extras.can(user,'products') or extras.can(user,'assign') else [],categories=v252.categories(c) if extras.can(user,'products') or extras.can(user,'assign') or admin else [],light_status={'on':light_on,'error':light_error} if admin else {},settings=cfg if admin else {},tech_enabled=any(x['id']==tech_id and x['enabled'] for x in rows),tech_slot=tech_id,dashboard=dashboard,sumup=sumup.public(c) if admin else {},payment_pending=bool(sumup.pending(c)) if admin else False,mail=m if admin else {'recipient':m['recipient']} if extras.can(user,'email') else {},sales=sale_rows,events=[dict(r) for r in c.execute('SELECT * FROM events ORDER BY id DESC LIMIT 100')] if extras.can(user,'logs') else [],mode=MODE,error=hardware_error,busy=bool(jobs))); return
         self.respond(404,{'error':'Nicht gefunden'})
@@ -522,7 +518,7 @@ if __name__=='__main__':
     configure()
     threading.Thread(target=light_loop,daemon=True).start()
     threading.Thread(target=extras.scheduler,args=(db,STOP),daemon=True).start()
-    print(f'WeinXpress V2.5.5 {MODE}\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin',flush=True)
+    print(f'WeinXpress V2.5.6 {MODE}\nDisplay: http://localhost:{a.port}/display\nAdmin: http://localhost:{a.port}/admin',flush=True)
     server=ThreadingHTTPServer((a.host,a.port),Handler)
     kiosk_server=ThreadingHTTPServer(('127.0.0.1',a.port+1),Handler); kiosk_server.kiosk=True
     threading.Thread(target=kiosk_server.serve_forever,daemon=True).start()

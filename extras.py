@@ -1,6 +1,7 @@
 """V2.5 reporting, permissions and mail. No payment provider integration."""
 import csv, io, json, zipfile, smtplib, ssl, threading, datetime as dt
 from email.message import EmailMessage
+import report_pdf
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 TZ=ZoneInfo('Europe/Berlin')
@@ -54,6 +55,20 @@ def report(c,d,show_cost=True):
     fees=sum(r['fee'] for r in ok) if all(r.get('fee') is not None for r in ok) else None
     total=sum(r['cents'] for r in ok)
     return dict(rows=rows,count=len(ok),total=total,cost=costs,fees=fees,gross=total-costs if costs is not None else None,daily=daily,test=d.get('test',False),start=str(start),end=str(end))
+def dashboard_report(c,today,test,show_cost):
+    period={'from':str(today.replace(day=1)),'to':str(today),'test':test}
+    dashboard=report(c,period,show_cost)
+    dashboard.pop('rows',None)
+    week=report(c,{'from':str(today-dt.timedelta(days=6)),'to':str(today),'test':test},False)
+    dashboard['week']={str(today-dt.timedelta(days=i)):week['daily'].get(str(today-dt.timedelta(days=i)),0) for i in range(6,-1,-1)}
+    day=report(c,{'from':str(today),'to':str(today),'test':test},show_cost)
+    dashboard['today_count']=day['count']
+    if show_cost:
+        dashboard['today_gross']=day['gross']
+    else:
+        dashboard.pop('cost',None)
+        dashboard.pop('gross',None)
+    return dashboard
 def matrix(r,show_cost=True):
     def eur(n): return '' if n is None else format(n/100,'.2f').replace('.',',')
     head=['Verkaufstag','Produkt','Kategorie','Verkauf EUR','Uhrzeit','Fach','Status','Modus','Gebühr EUR','Transaktion','Zahlungsreferenz']
@@ -85,57 +100,7 @@ def export(r,fmt,show_cost=True):
             z.writestr('xl/worksheets/sheet1.xml','<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'+''.join('<row r="'+str(i)+'">'+''.join(cell(x,j,i) for j,x in enumerate(row))+'</row>' for i,row in enumerate(rows,1))+'</sheetData></worksheet>')
         return name,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',b.getvalue()
     if fmt=='pdf':
-        def euro(n):return '–' if n is None else f'{n/100:,.2f}'.replace(',','X').replace('.',',').replace('X','.')+' EUR'
-        def counted(x):return x.get('paid') or x['status'] in ('Testverkauf abgeschlossen','Verkauf abgeschlossen')
-        objs=[b'',b'',b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>']; pages=[]; commands=[]; y=0
-        def rect(x,y,w,h,color):commands.append(f'{color} rg {x} {y} {w} {h} re f')
-        def txt(x,y,text,size=10,bold=False,color='0.19 0.14 0.16'):
-            v=str(text).encode('cp1252','replace').replace(b'\\',b'\\\\').replace(b'(',b'\\(').replace(b')',b'\\)').replace(b'\n',b' ').replace(b'\r',b' ')
-            commands.append(f'{color} rg BT /F{2 if bold else 1} {size} Tf {x} {y} Td '.encode()+b'('+v+b') Tj ET')
-        def finish():
-            rect(35,42,525,1,'0.8 0.76 0.77');txt(35,27,'WeinXpress | Automatisch erstellter Bericht',8);txt(505,27,'Seite '+str(len(pages)+1),8)
-            stream=b'\n'.join(x.encode() if isinstance(x,str) else x for x in commands)
-            si=len(objs)+1;objs.append(b'<< /Length '+str(len(stream)).encode()+b' >>\nstream\n'+stream+b'\nendstream');pi=len(objs)+1;pages.append(pi);objs.append(f'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {si} 0 R >>'.encode());commands.clear()
-        def header(first=False):
-            nonlocal y
-            rect(0,760,595,82,'0.408 0.157 0.243');txt(35,801,'WeinXpress',27,True,'1 1 1');txt(36,780,'VINOTHEK  |  24/7',11,False,'1 1 1')
-            txt(35,730,'TESTABRECHNUNG' if r['test'] else 'Verkaufsabrechnung',20,True);txt(35,710,r['start']+' bis '+r['end'],11)
-            y=680
-            if first:
-                cards=[('Umsatz',euro(r['total'])),('Verkäufe',r['count']),('Wareneinsatz',euro(r['cost']))] if show_cost else [('Umsatz',euro(r['total'])),('Verkäufe',r['count'])]
-                for i,(k,v) in enumerate(cards):rect(35+i*177,620,165,65,'0.96 0.93 0.92');txt(45+i*177,663,k,10);txt(45+i*177,638,v,16,True)
-                if show_cost:txt(35,598,'Rohertrag: '+euro(r['gross'])+'   |   Gebühren: '+euro(r['fees'])+'   |   Nach Gebühren: '+euro(r['gross']-r['fees'] if r['gross'] is not None and r['fees'] is not None else None),10)
-                y=575
-            rect(35,y-24,525,24,'0.408 0.157 0.243')
-            for x,label in [(42,'Produkt'),(260,'Kategorie'),(375,'Verkauf')]+([(440,'Einkauf'),(505,'Ertrag')] if show_cost else []):txt(x,y-16,label,9,True,'1 1 1')
-            y-=32
-        def room(n):
-            if y-n<65:finish();header()
-        header(True)
-        groups={}
-        for x in r['rows']:groups.setdefault(x['created'][:10],[]).append(x)
-        for day,items in groups.items():
-            room(45);rect(35,y-20,525,20,'0.92 0.87 0.89');txt(42,y-14,day[8:10]+'.'+day[5:7]+'.'+day[:4],11,True);y-=25
-            total=0; costs=[]
-            for j,x in enumerate(items):
-                room(40)
-                if j%2==0:rect(35,y-18,525,18,'0.98 0.97 0.96')
-                txt(42,y-12,x['name'][:38],9);txt(260,y-12,(x.get('category') or 'Nicht erfasst')[:20],9);txt(375,y-12,euro(x['cents']),9)
-                if show_cost:txt(440,y-12,euro(x.get('cost')),9);txt(505,y-12,euro(x['cents']-x['cost'] if x.get('cost') is not None else None),9)
-                y-=20
-                if counted(x):total+=x['cents'];costs.append(x.get('cost'))
-                if x['status'] not in ('Testverkauf abgeschlossen','Verkauf abgeschlossen'):
-                    room(16);txt(42,y-10,x['status'][:88],8);y-=14
-            room(25);rect(35,y-19,525,19,'0.94 0.91 0.92');txt(42,y-13,'Tagessumme',10,True);txt(375,y-13,euro(total),9,True)
-            if show_cost:
-                cost=sum(costs) if all(v is not None for v in costs) else None;txt(440,y-13,euro(cost),9,True);txt(505,y-13,euro(total-cost if cost is not None else None),9,True)
-            y-=30
-        room(42);rect(35,y-28,525,28,'0.408 0.157 0.243');txt(45,y-18,'Gesamtumsatz',12,True,'1 1 1');txt(375,y-18,euro(r['total']),12,True,'1 1 1');y-=38
-        finish()
-        objs[0]=b'<< /Type /Catalog /Pages 2 0 R >>';objs[1]=('<< /Type /Pages /Count '+str(len(pages))+' /Kids ['+' '.join(str(p)+' 0 R' for p in pages)+'] >>').encode();out=b'%PDF-1.4\n';offsets=[0]
-        for i,obj in enumerate(objs,1):offsets.append(len(out));out+=str(i).encode()+b' 0 obj\n'+obj+b'\nendobj\n'
-        pos=len(out);out+=b'xref\n0 '+str(len(offsets)).encode()+b'\n0000000000 65535 f \n'+b''.join(f'{o:010d} 00000 n \n'.encode() for o in offsets[1:])+f'trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{pos}\n%%EOF\n'.encode()
-        return name,'application/pdf',out
+        return name,'application/pdf',report_pdf.render(r)
     raise ValueError('Unbekanntes Dateiformat')
 def send(m,recipient,attachment=None):
     if not m['host'] or not m['sender'] or not recipient or '@' not in recipient or any(x in recipient for x in ('\r','\n',',',';')):raise ValueError('SMTP und gültige Empfängeradresse erforderlich')
